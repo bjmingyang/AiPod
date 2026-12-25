@@ -30,7 +30,16 @@ class PlaybackCaptureService : Service() {
         var activeProjection: MediaProjection? = null
             private set
 
-        fun start(context: Context, resultCode: Int, data: Intent) {
+        @Volatile
+        private var customProjectionConsumer: ((MediaProjection?) -> Unit)? = null
+
+        fun start(
+            context: Context,
+            resultCode: Int,
+            data: Intent,
+            onProjectionReady: ((MediaProjection?) -> Unit)? = null,
+        ) {
+            customProjectionConsumer = onProjectionReady
             val intent = Intent(context, PlaybackCaptureService::class.java).apply {
                 putExtra(EXTRA_RESULT_CODE, resultCode)
                 putExtra(EXTRA_RESULT_DATA, data)
@@ -50,8 +59,8 @@ class PlaybackCaptureService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ensureChannel()
         val notif = Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("FIIL GS Links 同声传译运行中")
-            .setContentText("正在捕获手机播放声音（YouTube/媒体）并实时翻译到耳机")
+            .setContentTitle("AiPod 系统声音捕获运行中")
+            .setContentText("正在捕获手机/耳机播放声音进行实时录音或同声传译")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
             .build()
@@ -75,7 +84,12 @@ class PlaybackCaptureService : Service() {
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             val proj = runCatching { mpm.getMediaProjection(code, data) }.getOrNull()
             activeProjection = proj
-            if (proj != null) {
+            val consumer = customProjectionConsumer
+            customProjectionConsumer = null
+            if (consumer != null) {
+                consumer(proj)
+                if (proj == null) stopSelf()
+            } else if (proj != null) {
                 SimultaneousInterpreter.startWithPlaybackCapture(applicationContext, proj)
             } else {
                 SimultaneousInterpreter.reportExternalError("获取系统音频捕获权限失败，请重试")

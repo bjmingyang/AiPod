@@ -2,10 +2,17 @@ package moe.chenxy.fiilpods.ui.fiilplus
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Context
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Process
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -40,6 +47,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -68,6 +76,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import moe.chenxy.fiilpods.f048.DirectBleF048Manager
+import moe.chenxy.fiilpods.f048.PlaybackCaptureService
 import moe.chenxy.fiilpods.f048.SherpaAsrModel
 import top.yukonga.miuix.kmp.basic.Text
 import java.io.ByteArrayOutputStream
@@ -150,13 +159,15 @@ fun FiilPlusSceneRecordScreen(
     var renameDraft by remember { mutableStateOf(scene.title) }
 
     var liveTextEnabled by remember(scene) { mutableStateOf(scene.defaultLiveText) }
+    var capturePlaybackAudio by remember(scene) { mutableStateOf(scene == RecordingScene.MEETING) }
     var isRecordingLocal by remember { mutableStateOf(false) }
     var useHeadphoneBle by remember { mutableStateOf(false) }
     var startTimeText by remember { mutableStateOf("--") }
     var elapsedSec by remember { mutableLongStateOf(0L) }
+    var audioLevel by remember { mutableFloatStateOf(0f) }
     var committedTranscript by remember { mutableStateOf("") }
     var partialTranscript by remember { mutableStateOf("") }
-    var statusTip by remember { mutableStateOf("点击下方红色按钮开始${scene.title}") }
+    var statusTip by remember { mutableStateOf("选择音源后，点击下方红色按钮开始${scene.title}") }
     var savedFile by remember { mutableStateOf<File?>(null) }
 
     val activeFlag = remember { AtomicBoolean(false) }
@@ -195,7 +206,7 @@ fun FiilPlusSceneRecordScreen(
     }
 
     @SuppressLint("MissingPermission")
-    fun startMicCaptureAndAsr(recordToWav: Boolean) {
+    fun startAudioCaptureAndAsr(recordToWav: Boolean, projection: MediaProjection? = null) {
         activeFlag.set(true)
         if (recordToWav) pcmBuffer.reset()
         scope.launch(Dispatchers.IO) {
@@ -233,6 +244,10 @@ fun FiilPlusSceneRecordScreen(
                         decodingMethod = "greedy_search",
                     )
                     recognizer = OnlineRecognizer(assetManager = null, config = cfg)
+                } else if (liveTextEnabled) {
+                    withContext(Dispatchers.Main) {
+                        statusTip = "录音中（未检测到本机 Sherpa 离线模型，请到同声传译页下载模型以开启实时转文字）"
+                    }
                 }
 
                 val sampleRate = 16000
@@ -241,21 +256,43 @@ fun FiilPlusSceneRecordScreen(
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
                 ).coerceAtLeast(3200)
-                val source = if (scene == RecordingScene.CALL) {
-                    MediaRecorder.AudioSource.VOICE_COMMUNICATION
+
+                audioRecord = if (projection != null) {
+                    val capCfg = AudioPlaybackCaptureConfiguration.Builder(projection)
+                        .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                        .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                        .addMatchingUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                        .excludeUid(Process.myUid())
+                        .build()
+                    AudioRecord.Builder()
+                        .setAudioFormat(
+                            AudioFormat.Builder()
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(sampleRate)
+                                .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                                .build(),
+                        )
+                        .setBufferSizeInBytes(minBuf * 2)
+                        .setAudioPlaybackCaptureConfig(capCfg)
+                        .build()
                 } else {
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION
+                    val source = if (scene == RecordingScene.CALL) {
+                        MediaRecorder.AudioSource.VOICE_COMMUNICATION
+                    } else {
+                        MediaRecorder.AudioSource.VOICE_RECOGNITION
+                    }
+                    AudioRecord(
+                        source,
+                        sampleRate,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        minBuf * 2,
+                    )
                 }
-                audioRecord = AudioRecord(
-                    source,
-                    sampleRate,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    minBuf * 2,
-                )
                 if (audioRecord.state != AudioRecord.STATE_INITIALIZED) {
                     withContext(Dispatchers.Main) {
-                        statusTip = "麦克风初始化失败"
+                        statusTip = "音频采集初始化失败"
                         isRecordingLocal = false
                     }
                     return@launch
@@ -270,6 +307,16 @@ fun FiilPlusSceneRecordScreen(
                 while (activeFlag.get()) {
                     val n = audioRecord.read(shortBuf, 0, shortBuf.size)
                     if (n <= 0) continue
+                    var sumSq = 0.0
+                    for (i in 0 until n) {
+                        val v = shortBuf[i] / 32768.0f
+                        floatBuf[i] = v
+                        sumSq += (v * v).toDouble()
+                    }
+                    val rms = kotlin.math.sqrt(sumSq / n).toFloat()
+                    withContext(Dispatchers.Main) {
+                        audioLevel = (rms * 5.5f).coerceIn(0f, 1f)
+                    }
                     if (recordToWav) {
                         var bi = 0
                         for (i in 0 until n) {
@@ -280,9 +327,6 @@ fun FiilPlusSceneRecordScreen(
                         pcmBuffer.write(byteBuf, 0, n * 2)
                     }
                     if (liveTextEnabled && recognizer != null && stream != null) {
-                        for (i in 0 until n) {
-                            floatBuf[i] = shortBuf[i] / 32768.0f
-                        }
                         stream.acceptWaveform(floatBuf.copyOf(n), sampleRate)
                         while (recognizer.isReady(stream)) {
                             recognizer.decode(stream)
@@ -314,6 +358,11 @@ fun FiilPlusSceneRecordScreen(
                 runCatching { audioRecord.release() }
                 runCatching { stream?.release() }
                 runCatching { recognizer?.release() }
+                if (projection != null) {
+                    PlaybackCaptureService.stop(context)
+                }
+
+                withContext(Dispatchers.Main) { audioLevel = 0f }
 
                 if (recordToWav && pcmBuffer.size() > 0) {
                     val pcm = pcmBuffer.toByteArray()
@@ -325,13 +374,15 @@ fun FiilPlusSceneRecordScreen(
                     DirectBleF048Manager.refreshLocalRecordings()
                     withContext(Dispatchers.Main) {
                         savedFile = out
-                        statusTip = "本机录音已保存：${out.name} (${pcm.size / 32000}秒)"
+                        statusTip = "录音已保存：${out.name} (${pcm.size / 32000}秒)"
                     }
                 }
             } catch (e: Exception) {
                 runCatching { audioRecord?.release() }
                 runCatching { recognizer?.release() }
+                if (projection != null) PlaybackCaptureService.stop(context)
                 withContext(Dispatchers.Main) {
+                    audioLevel = 0f
                     statusTip = "录音异常：${e.message}"
                     isRecordingLocal = false
                 }
@@ -339,7 +390,7 @@ fun FiilPlusSceneRecordScreen(
         }
     }
 
-    fun beginRecording() {
+    fun beginMicRecording() {
         savedFile = null
         elapsedSec = 0L
         committedTranscript = ""
@@ -354,21 +405,59 @@ fun FiilPlusSceneRecordScreen(
         if (bleState.connected && !bleState.isGenericHeadset) {
             useHeadphoneBle = true
             isRecordingLocal = true
-            statusTip = "正在通过 FIIL 耳机采集「${scene.title}」…"
+            statusTip = "正在通过 FIIL 耳机麦克风采集「${scene.title}」…"
             DirectBleF048Manager.startLiveRecord(sanitizeTitle(recordTitle))
-            // 若已授麦克风权限，同时启用 Sherpa 离线实时转文字
             if (hasMicPerm) {
-                startMicCaptureAndAsr(recordToWav = false)
+                startAudioCaptureAndAsr(recordToWav = false, projection = null)
             }
         } else {
             useHeadphoneBle = false
             isRecordingLocal = true
             statusTip = if (bleState.isGenericHeadset) {
-                "通用蓝牙模式：已通过系统音频采集「${scene.title}」…"
+                "通用蓝牙模式：正在通过麦克风采集「${scene.title}」…"
             } else {
-                "耳机未连接，已自动使用本机麦克风「${scene.title}」…"
+                "正在通过本机麦克风采集「${scene.title}」…"
             }
-            startMicCaptureAndAsr(recordToWav = true)
+            startAudioCaptureAndAsr(recordToWav = true, projection = null)
+        }
+    }
+
+    fun beginPlaybackRecording(projection: MediaProjection) {
+        savedFile = null
+        elapsedSec = 0L
+        committedTranscript = ""
+        partialTranscript = ""
+        startTimeText = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date())
+        useHeadphoneBle = false
+        isRecordingLocal = true
+        statusTip = "正在内录耳机/手机播放的声音（支持 YouTube / 线上会议 / 语音）并实时转写…"
+        startAudioCaptureAndAsr(recordToWav = true, projection = projection)
+    }
+
+    val projectionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) { res ->
+        if (res.resultCode == Activity.RESULT_OK && res.data != null) {
+            PlaybackCaptureService.start(context, res.resultCode, res.data!!) { proj ->
+                scope.launch(Dispatchers.Main) {
+                    if (proj != null) {
+                        beginPlaybackRecording(proj)
+                    } else {
+                        statusTip = "获取系统音频捕获权限失败，请重试"
+                    }
+                }
+            }
+        } else {
+            Toast.makeText(context, "已取消系统声音内录授权", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun triggerStart() {
+        if (capturePlaybackAudio) {
+            val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            projectionLauncher.launch(mpm.createScreenCaptureIntent())
+        } else {
+            beginMicRecording()
         }
     }
 
@@ -394,7 +483,7 @@ fun FiilPlusSceneRecordScreen(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (granted || bleState.connected) {
-            beginRecording()
+            triggerStart()
         } else {
             Toast.makeText(context, "请授予麦克风权限后再开始录音", Toast.LENGTH_SHORT).show()
         }
@@ -525,11 +614,51 @@ fun FiilPlusSceneRecordScreen(
                 FiilGoldDivider()
                 Spacer(Modifier.height(8.dp))
 
-                Text(
-                    text = statusTip,
-                    fontSize = 11.sp,
-                    color = FiilColors.GoldDim,
+                // ── 音源切换（耳机播放声音内录 vs 现场麦克风）────────────────────────
+                FiilSegmentedPill(
+                    options = listOf("耳机/手机播放声音（内录）", "麦克风（人声/现场）"),
+                    selectedIndex = if (capturePlaybackAudio) 0 else 1,
+                    onSelect = { idx ->
+                        if (!isRecordingNow) {
+                            capturePlaybackAudio = (idx == 0)
+                        } else {
+                            Toast.makeText(context, "请先停止当前录音再切换音源", Toast.LENGTH_SHORT).show()
+                        }
+                    },
                 )
+                Spacer(Modifier.height(8.dp))
+
+                // ── 状态提示 + 实时音频电平条 ────────────────────────────────────
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = statusTip,
+                        fontSize = 11.sp,
+                        color = FiilColors.GoldDim,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (isRecordingNow) {
+                        Spacer(Modifier.width(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .width(56.dp)
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(FiilColors.SurfaceDeep),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(audioLevel.coerceIn(0.05f, 1f))
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(3.dp))
+                                    .background(if (audioLevel > 0.15f) FiilColors.Green else FiilColors.GoldTrack),
+                            )
+                        }
+                    }
+                }
                 Spacer(Modifier.height(8.dp))
 
                 // ── 实时离线转文字显示区 ──────────────────────────────────────────
@@ -710,7 +839,7 @@ fun FiilPlusSceneRecordScreen(
                                             Manifest.permission.RECORD_AUDIO,
                                         ) == PackageManager.PERMISSION_GRANTED
                                         if (granted) {
-                                            beginRecording()
+                                            triggerStart()
                                         } else {
                                             micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                         }
