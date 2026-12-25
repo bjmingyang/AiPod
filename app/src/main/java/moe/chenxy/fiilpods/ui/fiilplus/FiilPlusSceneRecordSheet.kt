@@ -112,9 +112,9 @@ enum class RecordingScene(
         title = "通话录音",
         shortLabel = "通话",
         filePrefix = "通话录音",
-        desc = "耳机/本机通话采集 + 实时计时 + 通话要点摘要",
+        desc = "耳机/本机通话采集 + 离线实时转文字 + 通话要点摘要",
         glyph = "☎",
-        defaultLiveText = false,
+        defaultLiveText = true,
     ),
     LIVE(
         id = "live",
@@ -221,6 +221,9 @@ fun FiilPlusSceneRecordScreen(
                         File(d, m.joinerFile).exists() && File(d, "tokens.txt").exists()
                 }
                 if (modelChoice != null) {
+                    withContext(Dispatchers.Main) {
+                        statusTip = "正在加载离线转写模型 ${modelChoice.label}…"
+                    }
                     val d = File(baseDir, modelChoice.folderRel)
                     val cfg = OnlineRecognizerConfig(
                         featConfig = FeatureConfig(sampleRate = 16000, featureDim = 80),
@@ -236,14 +239,17 @@ fun FiilPlusSceneRecordScreen(
                             provider = "cpu",
                         ),
                         endpointConfig = EndpointConfig(
-                            rule1 = EndpointRule(false, 2.4f, 0f),
-                            rule2 = EndpointRule(true, 1.0f, 0f),
-                            rule3 = EndpointRule(false, 0f, 20f),
+                            rule1 = EndpointRule(false, 2.2f, 0f),
+                            rule2 = EndpointRule(true, 0.7f, 0f),
+                            rule3 = EndpointRule(false, 0f, 10f),
                         ),
                         enableEndpoint = true,
                         decodingMethod = "greedy_search",
                     )
                     recognizer = OnlineRecognizer(assetManager = null, config = cfg)
+                    withContext(Dispatchers.Main) {
+                        statusTip = "● 录音中 · ${modelChoice.label} 离线实时转写已就绪"
+                    }
                 } else if (liveTextEnabled) {
                     withContext(Dispatchers.Main) {
                         statusTip = "录音中（未检测到本机 Sherpa 离线模型，请到同声传译页下载模型以开启实时转文字）"

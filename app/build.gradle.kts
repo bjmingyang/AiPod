@@ -80,8 +80,8 @@ android {
         //   ④ 设置页注入卡与模块详情页文案口径统一（读取中 / 已启用 / 未回报授权位 / 未解锁）。
         //   随后两轮代码审查只修「加了没生效」与「加了有 bug」，不加功能：
         //   死分支、去重吞广播、乐观更新回不来、注册/发广播未兜异常等共 16 处。
-        versionCode = 3
-        versionName = "1.0.2"
+        versionCode = 4
+        versionName = "1.0.3"
         buildConfigField("long", "BUILD_TIMESTAMP", System.currentTimeMillis().toString())
     }
 
