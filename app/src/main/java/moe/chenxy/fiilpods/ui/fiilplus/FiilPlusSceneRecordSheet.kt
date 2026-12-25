@@ -261,7 +261,6 @@ fun FiilPlusSceneRecordScreen(
                     val capCfg = AudioPlaybackCaptureConfiguration.Builder(projection)
                         .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
                         .addMatchingUsage(AudioAttributes.USAGE_GAME)
-                        .addMatchingUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                         .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
                         .excludeUid(Process.myUid())
                         .build()
@@ -454,8 +453,13 @@ fun FiilPlusSceneRecordScreen(
 
     fun triggerStart() {
         if (capturePlaybackAudio) {
-            val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            projectionLauncher.launch(mpm.createScreenCaptureIntent())
+            val existingProj = PlaybackCaptureService.activeProjection
+            if (existingProj != null) {
+                beginPlaybackRecording(existingProj)
+            } else {
+                val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                projectionLauncher.launch(mpm.createScreenCaptureIntent())
+            }
         } else {
             beginMicRecording()
         }
@@ -569,12 +573,12 @@ fun FiilPlusSceneRecordScreen(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             FiilCard(
                 modifier = Modifier.weight(1f),
-                contentPadding = 14.dp,
+                contentPadding = 10.dp,
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -780,7 +784,7 @@ fun FiilPlusSceneRecordScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding(),
-                contentPadding = 12.dp,
+                contentPadding = 8.dp,
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
