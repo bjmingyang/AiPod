@@ -356,9 +356,43 @@ fun FiilPlusInterpretScreen(
                 }
                 Spacer(Modifier.height(10.dp))
 
-                // 语种快捷切换（3 列 x 2 行）
+                // 语种快捷切换：顶部首推「中↔英 双向自动互译」通栏按钮 + 下方 6 个单向锁定快捷项
+                val autoPair = LangPair.ZH_EN_AUTO
+                val autoActive = state.langPair == autoPair
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (autoActive) FiilColors.Gold else FiilColors.SurfaceDark)
+                        .border(
+                            0.8.dp,
+                            if (autoActive) FiilColors.Gold else FiilColors.GoldTrack,
+                            RoundedCornerShape(8.dp),
+                        )
+                        .clickable { SimultaneousInterpreter.setLangPair(autoPair) }
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "✦ 中 ↔ 英（双向自动互译）",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (autoActive) FiilColors.DarkOnGold else FiilColors.Gold,
+                        )
+                        Text(
+                            text = if (autoActive) "已启用 · 零精度损失" else "点击开启",
+                            fontSize = 10.sp,
+                            color = if (autoActive) FiilColors.DarkOnGold.copy(alpha = 0.8f) else FiilColors.TextMuted,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    LangPair.entries.chunked(3).forEach { rowPairs ->
+                    LangPair.entries.filter { !it.isBidirectional }.chunked(3).forEach { rowPairs ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -368,7 +402,7 @@ fun FiilPlusInterpretScreen(
                                 Box(
                                     modifier = Modifier
                                         .weight(1f)
-                                        .height(30.dp)
+                                        .height(28.dp)
                                         .clip(RoundedCornerShape(6.dp))
                                         .background(if (active) FiilColors.Gold else FiilColors.SurfaceDark)
                                         .border(
@@ -381,7 +415,7 @@ fun FiilPlusInterpretScreen(
                                 ) {
                                     Text(
                                         text = lp.label,
-                                        fontSize = 12.sp,
+                                        fontSize = 11.sp,
                                         fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
                                         color = if (active) FiilColors.DarkOnGold else FiilColors.Gold,
                                     )

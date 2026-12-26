@@ -105,7 +105,9 @@ enum class LangPair(
     val dstLocale: Locale,
     val srcNameEn: String,
     val dstNameEn: String,
+    val isBidirectional: Boolean = false,
 ) {
+    ZH_EN_AUTO("中 ↔ 英", TranslateLanguage.ENGLISH, TranslateLanguage.CHINESE, "zh-CN", Locale.SIMPLIFIED_CHINESE, "Chinese or English", "English or Chinese", true),
     ZH_TO_EN("中 → 英", TranslateLanguage.CHINESE, TranslateLanguage.ENGLISH, "zh-CN", Locale.US, "Chinese", "English"),
     EN_TO_ZH("英 → 中", TranslateLanguage.ENGLISH, TranslateLanguage.CHINESE, "en-US", Locale.SIMPLIFIED_CHINESE, "English", "Chinese"),
     ZH_TO_JA("中 → 日", TranslateLanguage.CHINESE, TranslateLanguage.JAPANESE, "zh-CN", Locale.JAPAN, "Chinese", "Japanese"),
@@ -128,7 +130,7 @@ data class InterpretState(
     val inputSource: InterpretInputSource = InterpretInputSource.MICROPHONE,
     val selectedAsrModel: SherpaAsrModel = SherpaAsrModel.X_ASR_FP32,
     val availableAsrModels: Set<SherpaAsrModel> = emptySet(),
-    val langPair: LangPair = LangPair.EN_TO_ZH,
+    val langPair: LangPair = LangPair.ZH_EN_AUTO,
     val statusText: String = "就绪 · 选择语言与引擎后点击开始同声传译",
     val partialSource: String = "",
     val partialTarget: String = "",
@@ -165,6 +167,7 @@ object SimultaneousInterpreter {
     private var usingOnDeviceRecognizer = false
     private var preferOfflineAsr = true
     private var translator: Translator? = null
+    private var reverseTranslator: Translator? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var appCtx: Context? = null
@@ -364,6 +367,8 @@ object SimultaneousInterpreter {
         runCatching { tts?.stop() }
         runCatching { translator?.close() }
         translator = null
+        runCatching { reverseTranslator?.close() }
+        reverseTranslator = null
         closeOfflinePipe()
 
         // Stop Gemini Live
@@ -398,6 +403,24 @@ object SimultaneousInterpreter {
     }
 
     /**
+     * 毫秒级中英主语种判定：统计汉字与拉丁字母比例。
+     * 中英夹杂时（例如「明天 review 一下 PR」），只要汉字占比达到阈值即判为中文，自动翻译为英文。
+     */
+    private fun isPrimarilyChinese(text: String): Boolean {
+        var cjk = 0
+        var latin = 0
+        for (ch in text) {
+            when {
+                ch in '\u4E00'..'\u9FFF' -> cjk++
+                ch in 'A'..'Z' || ch in 'a'..'z' -> latin++
+            }
+        }
+        if (cjk == 0) return false
+        if (latin == 0) return true
+        return cjk >= 2 && cjk * 3 >= latin
+    }
+
+    /**
      * 手动文本测试翻译（离线 ML Kit + TTS 播报），便于无麦克风或静音环境快速验证离线语言包。
      */
     fun translateTextManually(context: Context, text: String) {
@@ -406,10 +429,15 @@ object SimultaneousInterpreter {
         appCtx = context.applicationContext
         ensureTts(context.applicationContext)
         val pair = _state.value.langPair
+        val isZh = pair.isBidirectional && isPrimarilyChinese(trimmed)
+        val srcLang = if (isZh) TranslateLanguage.CHINESE else pair.srcMlKit
+        val dstLang = if (isZh) TranslateLanguage.ENGLISH else pair.dstMlKit
+        val dstLoc = if (isZh) Locale.US else pair.dstLocale
+        val dirTag = if (pair.isBidirectional) (if (isZh) "离线·中→英" else "离线·英→中") else "离线MLKit"
         _state.update { it.copy(statusText = "正在加载/调用 ML Kit 离线模型 (${pair.label})…") }
         val opts = TranslatorOptions.Builder()
-            .setSourceLanguage(pair.srcMlKit)
-            .setTargetLanguage(pair.dstMlKit)
+            .setSourceLanguage(srcLang)
+            .setTargetLanguage(dstLang)
             .build()
         val client = runCatching { Translation.getClient(opts) }.getOrElse { e ->
             _state.update { it.copy(statusText = "初始化 ML Kit 失败：${e.message}") }
@@ -419,9 +447,9 @@ object SimultaneousInterpreter {
             .addOnSuccessListener {
                 client.translate(trimmed)
                     .addOnSuccessListener { translated ->
-                        appendEntry(trimmed, translated, "离线MLKit")
-                        _state.update { it.copy(statusText = "离线翻译完成（${pair.label}）") }
-                        if (_state.value.ttsEnabled) speakOfflineTts(translated, pair.dstLocale)
+                        appendEntry(trimmed, translated, dirTag)
+                        _state.update { it.copy(statusText = "离线翻译完成（$dirTag）") }
+                        if (_state.value.ttsEnabled) speakOfflineTts(translated, dstLoc)
                         client.close()
                     }
                     .addOnFailureListener { e ->
@@ -458,6 +486,16 @@ object SimultaneousInterpreter {
             return
         }
         translator = client
+        reverseTranslator = if (pair.isBidirectional) {
+            runCatching {
+                Translation.getClient(
+                    TranslatorOptions.Builder()
+                        .setSourceLanguage(pair.dstMlKit)
+                        .setTargetLanguage(pair.srcMlKit)
+                        .build(),
+                )
+            }.getOrNull()
+        } else null
         client.downloadModelIfNeeded(DownloadConditions.Builder().build())
             .addOnSuccessListener {
                 if (!isActive.get()) return@addOnSuccessListener
@@ -658,12 +696,20 @@ object SimultaneousInterpreter {
                             val finalSrc = text
                             _state.update { it.copy(partialSource = finalSrc, partialTarget = "离线翻译中…") }
                             val curPair = _state.value.langPair
-                            translator?.translate(finalSrc)
+                            val useReverse = curPair.isBidirectional && isPrimarilyChinese(finalSrc)
+                            val activeTranslator = if (useReverse) (reverseTranslator ?: translator) else translator
+                            val ttsLocale = if (useReverse) Locale.US else curPair.dstLocale
+                            val dirTag = if (curPair.isBidirectional) {
+                                if (useReverse) "Sherpa·中→英" else "Sherpa·英→中"
+                            } else {
+                                "Sherpa离线"
+                            }
+                            activeTranslator?.translate(finalSrc)
                                 ?.addOnSuccessListener { translated ->
-                                    appendEntry(finalSrc, translated, "Sherpa离线")
+                                    appendEntry(finalSrc, translated, dirTag)
                                     _state.update { it.copy(partialSource = "", partialTarget = "") }
                                     if (_state.value.ttsEnabled) {
-                                        speakOfflineTts(translated, curPair.dstLocale)
+                                        speakOfflineTts(translated, ttsLocale)
                                     }
                                 }
                                 ?.addOnFailureListener {
@@ -1078,9 +1124,16 @@ object SimultaneousInterpreter {
                                 JSONArray().put(
                                     JSONObject().put(
                                         "text",
-                                        "You are a professional real-time simultaneous interpreter. " +
-                                            "Translate everything spoken in ${pair.srcNameEn} immediately into natural, concise ${pair.dstNameEn}. " +
-                                            "Output ONLY the translation without any explanation, greeting, or commentary.",
+                                        if (pair.isBidirectional) {
+                                            "You are a professional real-time bidirectional Chinese-English simultaneous interpreter. " +
+                                                "If the speaker speaks Chinese, immediately translate it into natural, concise spoken English. " +
+                                                "If the speaker speaks English, immediately translate it into natural, concise spoken Chinese. " +
+                                                "Output ONLY the translation without any explanation, greeting, or commentary."
+                                        } else {
+                                            "You are a professional real-time simultaneous interpreter. " +
+                                                "Translate everything spoken in ${pair.srcNameEn} immediately into natural, concise ${pair.dstNameEn}. " +
+                                                "Output ONLY the translation without any explanation, greeting, or commentary."
+                                        },
                                     ),
                                 ),
                             ),
