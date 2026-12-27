@@ -109,6 +109,7 @@ fun FiilPlusF048App(
     var showBleDialog by remember { mutableStateOf(false) }
     var showAiResultDialog by remember { mutableStateOf(false) }
     var showInterpretScreen by remember { mutableStateOf(false) }
+    var showModelHubScreen by remember { mutableStateOf(false) }
     var activeRecordingScene by remember { mutableStateOf<RecordingScene?>(null) }
 
     // AI 转写状态与配置（跨 Tab 共享）
@@ -213,6 +214,11 @@ fun FiilPlusF048App(
         }
     }
 
+    if (showModelHubScreen) {
+        FiilPlusModelHubScreen(onBack = { showModelHubScreen = false })
+        return
+    }
+
     if (activeRecordingScene != null) {
         val sc = activeRecordingScene!!
         FiilPlusSceneRecordScreen(
@@ -237,6 +243,7 @@ fun FiilPlusF048App(
                 showInterpretScreen = false
                 startTranscriptSummary(transcript)
             },
+            onOpenModelHub = { showModelHubScreen = true },
         )
         return
     }
@@ -295,6 +302,7 @@ fun FiilPlusF048App(
                             AiTranscribeClient.saveConfig(context, cfg)
                             Toast.makeText(context, "AI 模型配置已保存", Toast.LENGTH_SHORT).show()
                         },
+                        onOpenModelHub = { showModelHubScreen = true },
                         onSwitchToMiuixMode = onSwitchToMiuixMode,
                     )
                 }
@@ -1875,6 +1883,7 @@ private fun FiilPlusSetTab(
     state: F048DirectState,
     aiConfig: AiTranscribeClient.Config,
     onSaveAiConfig: (AiTranscribeClient.Config) -> Unit,
+    onOpenModelHub: () -> Unit,
     onSwitchToMiuixMode: (() -> Unit)?,
 ) {
     val scroll = rememberScrollState()
@@ -2089,6 +2098,36 @@ private fun FiilPlusSetTab(
                     enabled = state.connected,
                     onCheckedChange = { DirectBleF048Manager.setCallAutoRecord(it) },
                 )
+            }
+        }
+
+        // ── Card 5.5: 离线语音与翻译模型中心 ────────────────────────────────────
+        FiilCard(contentPadding = 16.dp) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onOpenModelHub() },
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(text = "离线模型中心（同传 & 转写）", fontSize = 16.sp, fontWeight = FontWeight.Medium, color = FiilColors.Gold)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "统一管理 Google 官方离线语音、SenseVoice-Small、Sherpa 流式模型及 ML Kit 翻译包",
+                        fontSize = 11.sp,
+                        color = FiilColors.Gold.copy(alpha = 0.78f),
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(FiilColors.Gold)
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text(text = "进入管理 ›", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = FiilColors.DarkOnGold)
+                }
             }
         }
 

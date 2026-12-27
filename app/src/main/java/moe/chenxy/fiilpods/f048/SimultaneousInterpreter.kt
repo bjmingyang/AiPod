@@ -1,6 +1,7 @@
 package moe.chenxy.fiilpods.f048
 
 import android.annotation.SuppressLint
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
@@ -31,10 +32,17 @@ import com.google.mlkit.nl.translate.TranslatorOptions
 import com.k2fsa.sherpa.onnx.EndpointConfig
 import com.k2fsa.sherpa.onnx.EndpointRule
 import com.k2fsa.sherpa.onnx.FeatureConfig
+import com.k2fsa.sherpa.onnx.OfflineModelConfig
+import com.k2fsa.sherpa.onnx.OfflineRecognizer
+import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
+import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
 import com.k2fsa.sherpa.onnx.OnlineModelConfig
 import com.k2fsa.sherpa.onnx.OnlineRecognizer
 import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
+import com.k2fsa.sherpa.onnx.SileroVadModelConfig
+import com.k2fsa.sherpa.onnx.Vad
+import com.k2fsa.sherpa.onnx.VadModelConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -72,28 +80,56 @@ enum class SherpaAsrModel(
     val id: String,
     val label: String,
     val sizeDesc: String,
+    val desc: String,
     val folderRel: String,
     val encoderFile: String,
     val decoderFile: String,
     val joinerFile: String,
+    val requiredFiles: List<String>,
 ) {
+    GOOGLE_OFFLINE(
+        id = "google_offline",
+        label = "Google 官方离线语音",
+        sizeDesc = "系统端侧 · 抗口音最强",
+        desc = "与 Google 翻译同款引擎，绕过小米直连 com.google.android.tts",
+        folderRel = "",
+        encoderFile = "",
+        decoderFile = "",
+        joinerFile = "",
+        requiredFiles = emptyList(),
+    ),
+    SENSEVOICE_VAD(
+        id = "sensevoice",
+        label = "SenseVoice-Small 高精度",
+        sizeDesc = "230 MB · 免 Google 最强",
+        desc = "Silero VAD 断句 + 双向全注意力，支持中英日韩粤、抗 BGM",
+        folderRel = "sherpa_models/sensevoice",
+        encoderFile = "model.int8.onnx",
+        decoderFile = "",
+        joinerFile = "",
+        requiredFiles = listOf("model.int8.onnx", "tokens.txt", "silero_vad.onnx"),
+    ),
     X_ASR_FP32(
         id = "fp32",
-        label = "全精度旗舰 fp32",
-        sizeDesc = "557 MB · 最高精度",
+        label = "Sherpa 流式旗舰 fp32",
+        sizeDesc = "557 MB · 逐字低延迟",
+        desc = "中英双语 480ms 实时流式出字，免 Google 纯离线",
         folderRel = "sherpa_models/fp32",
         encoderFile = "encoder.onnx",
         decoderFile = "decoder.onnx",
         joinerFile = "joiner.onnx",
+        requiredFiles = listOf("encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt"),
     ),
     X_ASR_INT8(
         id = "int8",
-        label = "轻量极速 int8",
-        sizeDesc = "128 MB · 省内存",
+        label = "Sherpa 流式轻量 int8",
+        sizeDesc = "128 MB · 省内存流畅",
+        desc = "轻量化中英双语流式模型，低内存手机推荐",
         folderRel = "sherpa_model",
         encoderFile = "encoder.int8.onnx",
         decoderFile = "decoder.onnx",
         joinerFile = "joiner.int8.onnx",
+        requiredFiles = listOf("encoder.int8.onnx", "decoder.onnx", "joiner.int8.onnx", "tokens.txt"),
     ),
 }
 
@@ -151,6 +187,8 @@ data class InterpretState(
 object SimultaneousInterpreter {
 
     private const val LIVE_MODEL_DEFAULT = "models/gemini-2.5-flash-native-audio-preview-12-2025"
+    private const val PREFS_INTERPRET = "f048_interpret_prefs"
+    private const val KEY_SELECTED_ASR_MODEL = "selected_asr_model_id"
 
     private val _state = MutableStateFlow(InterpretState())
     val state: StateFlow<InterpretState> = _state.asStateFlow()
@@ -160,8 +198,10 @@ object SimultaneousInterpreter {
     private val isTtsSpeaking = AtomicBoolean(false)
     private val ttsEndGuardUntilMs = AtomicLong(0L)
 
-    // Offline engine components (Sherpa-ONNX 本地流式离线 ASR + ML Kit 离线翻译 + Android 离线 TTS)
+    // Offline engine components (Google 官方离线 / SenseVoice+VAD / Sherpa 流式 + ML Kit + Android TTS)
     @Volatile private var sherpaRecognizer: OnlineRecognizer? = null
+    @Volatile private var senseVoiceRecognizer: OfflineRecognizer? = null
+    @Volatile private var sileroVad: Vad? = null
     @Volatile private var loadedAsrModelId: String? = null
     private var speechRecognizer: SpeechRecognizer? = null
     private var usingOnDeviceRecognizer = false
@@ -196,33 +236,41 @@ object SimultaneousInterpreter {
     }
 
     fun refreshLocalAsrModels(context: Context) {
-        val base = context.getExternalFilesDir(null) ?: return
+        val ctx = context.applicationContext
+        val savedId = ctx.getSharedPreferences(PREFS_INTERPRET, Context.MODE_PRIVATE)
+            .getString(KEY_SELECTED_ASR_MODEL, null)
         val found = SherpaAsrModel.entries.filter { m ->
-            val d = java.io.File(base, m.folderRel)
-            java.io.File(d, m.encoderFile).exists() &&
-                java.io.File(d, m.decoderFile).exists() &&
-                java.io.File(d, m.joinerFile).exists() &&
-                java.io.File(d, "tokens.txt").exists()
+            SherpaModelManager.isModelFilesReady(ctx, m)
         }.toSet()
         _state.update { cur ->
+            val savedModel = SherpaAsrModel.entries.firstOrNull { it.id == savedId }
             val preferred = when {
+                savedModel != null && savedModel in found -> savedModel
                 cur.selectedAsrModel in found -> cur.selectedAsrModel
+                SherpaAsrModel.SENSEVOICE_VAD in found -> SherpaAsrModel.SENSEVOICE_VAD
                 SherpaAsrModel.X_ASR_FP32 in found -> SherpaAsrModel.X_ASR_FP32
-                found.isNotEmpty() -> found.first()
+                SherpaAsrModel.X_ASR_INT8 in found -> SherpaAsrModel.X_ASR_INT8
+                SherpaAsrModel.GOOGLE_OFFLINE in found -> SherpaAsrModel.GOOGLE_OFFLINE
                 else -> cur.selectedAsrModel
             }
             cur.copy(availableAsrModels = found, selectedAsrModel = preferred)
         }
     }
 
-    fun selectAsrModel(model: SherpaAsrModel) {
+    fun selectAsrModel(model: SherpaAsrModel, context: Context? = null) {
         if (_state.value.running) stop()
+        (context ?: appCtx)?.applicationContext?.getSharedPreferences(PREFS_INTERPRET, Context.MODE_PRIVATE)
+            ?.edit()?.putString(KEY_SELECTED_ASR_MODEL, model.id)?.apply()
         if (loadedAsrModelId != null && loadedAsrModelId != model.id) {
             runCatching { sherpaRecognizer?.release() }
             sherpaRecognizer = null
+            runCatching { senseVoiceRecognizer?.release() }
+            senseVoiceRecognizer = null
+            runCatching { sileroVad?.release() }
+            sileroVad = null
             loadedAsrModelId = null
         }
-        _state.update { it.copy(selectedAsrModel = model, statusText = "离线识别模型已切换：${model.label}（${model.sizeDesc}）") }
+        _state.update { it.copy(selectedAsrModel = model, statusText = "离线识别引擎已切换：${model.label}") }
     }
 
     fun setInputSource(source: InterpretInputSource) {
@@ -500,30 +548,52 @@ object SimultaneousInterpreter {
             .addOnSuccessListener {
                 if (!isActive.get()) return@addOnSuccessListener
                 refreshLocalAsrModels(ctx)
-                val base = ctx.getExternalFilesDir(null)
                 val chosen = _state.value.selectedAsrModel
-                val candidates = listOf(chosen) + SherpaAsrModel.entries.filter { it != chosen }
-                val readyModel = candidates.firstOrNull { m ->
-                    val d = java.io.File(base, m.folderRel)
-                    java.io.File(d, m.encoderFile).exists() &&
-                        java.io.File(d, m.decoderFile).exists() &&
-                        java.io.File(d, m.joinerFile).exists() &&
-                        java.io.File(d, "tokens.txt").exists()
+                val base = ctx.getExternalFilesDir(null) ?: ctx.filesDir
+
+                if (chosen == SherpaAsrModel.GOOGLE_OFFLINE) {
+                    val googleComp = SherpaModelManager.findGoogleRecognitionComponent(ctx)
+                    if (googleComp != null) {
+                        _state.update { it.copy(statusText = "正在启动 Google 官方离线语音引擎 (${googleComp.packageName})…") }
+                        mainHandler.post { launchSpeechRecognizerLoop(ctx, forceStandard = false, explicitComponent = googleComp) }
+                        return@addOnSuccessListener
+                    } else {
+                        _state.update { it.copy(statusText = "未检测到 Google 语音服务，自动回退本地 Sherpa 离线模型…") }
+                    }
                 }
-                if (readyModel != null) {
-                    val d = java.io.File(base, readyModel.folderRel)
-                    _state.update { it.copy(selectedAsrModel = readyModel) }
-                    startSherpaOnnxOfflineLoop(
-                        ctx = ctx,
-                        model = readyModel,
-                        encoderPath = java.io.File(d, readyModel.encoderFile).absolutePath,
-                        decoderPath = java.io.File(d, readyModel.decoderFile).absolutePath,
-                        joinerPath = java.io.File(d, readyModel.joinerFile).absolutePath,
-                        tokensPath = java.io.File(d, "tokens.txt").absolutePath,
-                    )
-                } else {
-                    _state.update { it.copy(statusText = "未检测到 Sherpa-ONNX 离线模型，回退系统语音识别（${pair.label}）…") }
-                    mainHandler.post { launchSpeechRecognizerLoop(ctx) }
+
+                if (chosen == SherpaAsrModel.SENSEVOICE_VAD && SherpaModelManager.isModelFilesReady(ctx, SherpaAsrModel.SENSEVOICE_VAD)) {
+                    startSenseVoiceVadOfflineLoop(ctx, java.io.File(base, SherpaAsrModel.SENSEVOICE_VAD.folderRel))
+                    return@addOnSuccessListener
+                }
+
+                val streamingCandidates = listOf(chosen, SherpaAsrModel.X_ASR_FP32, SherpaAsrModel.X_ASR_INT8)
+                    .distinct()
+                    .filter { it == SherpaAsrModel.X_ASR_FP32 || it == SherpaAsrModel.X_ASR_INT8 }
+                val readyStreaming = streamingCandidates.firstOrNull { SherpaModelManager.isModelFilesReady(ctx, it) }
+
+                when {
+                    readyStreaming != null -> {
+                        val d = java.io.File(base, readyStreaming.folderRel)
+                        _state.update { it.copy(selectedAsrModel = readyStreaming) }
+                        startSherpaOnnxOfflineLoop(
+                            ctx = ctx,
+                            model = readyStreaming,
+                            encoderPath = java.io.File(d, readyStreaming.encoderFile).absolutePath,
+                            decoderPath = java.io.File(d, readyStreaming.decoderFile).absolutePath,
+                            joinerPath = java.io.File(d, readyStreaming.joinerFile).absolutePath,
+                            tokensPath = java.io.File(d, "tokens.txt").absolutePath,
+                        )
+                    }
+                    SherpaModelManager.isModelFilesReady(ctx, SherpaAsrModel.SENSEVOICE_VAD) -> {
+                        _state.update { it.copy(selectedAsrModel = SherpaAsrModel.SENSEVOICE_VAD) }
+                        startSenseVoiceVadOfflineLoop(ctx, java.io.File(base, SherpaAsrModel.SENSEVOICE_VAD.folderRel))
+                    }
+                    else -> {
+                        val googleComp = SherpaModelManager.findGoogleRecognitionComponent(ctx)
+                        _state.update { it.copy(statusText = "未检测到本地 Sherpa 模型，使用系统/Google 语音识别（可前往「模型管理」一键下载）…") }
+                        mainHandler.post { launchSpeechRecognizerLoop(ctx, forceStandard = false, explicitComponent = googleComp) }
+                    }
                 }
             }
             .addOnFailureListener { e ->
@@ -536,6 +606,201 @@ object SimultaneousInterpreter {
                 }
                 isActive.set(false)
             }
+    }
+
+    /**
+     * 免 Google 最强纯离线整句识别引擎：Silero VAD 自动语音断句 + 阿里开源 SenseVoice-Small (int8, 双向全注意力)。
+     * 抗口音、抗背景音乐、支持中/英/日/韩/粤五语种，K70 识别一句仅 ~150ms。
+     */
+    @SuppressLint("MissingPermission")
+    private fun startSenseVoiceVadOfflineLoop(ctx: Context, modelDir: java.io.File) {
+        val pair = _state.value.langPair
+        val proj = activeProjection
+        val isPlaybackMode = _state.value.inputSource == InterpretInputSource.PLAYBACK_AUDIO && proj != null
+        _state.update {
+            it.copy(
+                statusText = "正在加载 SenseVoice-Small 高精度模型 + Silero VAD…",
+            )
+        }
+        recordThread = Thread {
+            try {
+                if (loadedAsrModelId != null && loadedAsrModelId != SherpaAsrModel.SENSEVOICE_VAD.id) {
+                    runCatching { sherpaRecognizer?.release() }
+                    sherpaRecognizer = null
+                    runCatching { senseVoiceRecognizer?.release() }
+                    senseVoiceRecognizer = null
+                    runCatching { sileroVad?.release() }
+                    sileroVad = null
+                    loadedAsrModelId = null
+                }
+
+                val vad = sileroVad ?: run {
+                    val vadCfg = VadModelConfig(
+                        sileroVadModelConfig = SileroVadModelConfig(
+                            model = java.io.File(modelDir, "silero_vad.onnx").absolutePath,
+                            threshold = 0.45f,
+                            minSilenceDuration = 0.45f,
+                            minSpeechDuration = 0.25f,
+                            windowSize = 512,
+                            maxSpeechDuration = 10.0f,
+                        ),
+                        sampleRate = 16000,
+                        numThreads = 1,
+                        provider = "cpu",
+                        debug = false,
+                    )
+                    Vad(assetManager = null, config = vadCfg).also { sileroVad = it }
+                }
+                vad.reset()
+
+                val recognizer = senseVoiceRecognizer ?: run {
+                    val recCfg = OfflineRecognizerConfig(
+                        featConfig = FeatureConfig(sampleRate = 16000, featureDim = 80),
+                        modelConfig = OfflineModelConfig(
+                            senseVoice = OfflineSenseVoiceModelConfig(
+                                model = java.io.File(modelDir, "model.int8.onnx").absolutePath,
+                                language = "",
+                                useInverseTextNormalization = true,
+                            ),
+                            tokens = java.io.File(modelDir, "tokens.txt").absolutePath,
+                            numThreads = 4,
+                            debug = false,
+                            provider = "cpu",
+                        ),
+                    )
+                    OfflineRecognizer(assetManager = null, config = recCfg).also {
+                        senseVoiceRecognizer = it
+                        loadedAsrModelId = SherpaAsrModel.SENSEVOICE_VAD.id
+                    }
+                }
+
+                val sampleRate = 16000
+                val windowSamples = 512 // 32ms，严格对齐 Silero VAD windowSize
+                val chunkBytes = windowSamples * 2
+                val minBuf = AudioRecord.getMinBufferSize(
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                ).coerceAtLeast(chunkBytes * 4)
+
+                val rec = if (isPlaybackMode && proj != null) {
+                    val captureConfig = AudioPlaybackCaptureConfiguration.Builder(proj)
+                        .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                        .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                        .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                        .excludeUid(Process.myUid())
+                        .build()
+                    AudioRecord.Builder()
+                        .setAudioFormat(
+                            AudioFormat.Builder()
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(sampleRate)
+                                .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                                .build(),
+                        )
+                        .setBufferSizeInBytes(minBuf)
+                        .setAudioPlaybackCaptureConfig(captureConfig)
+                        .build()
+                } else {
+                    AudioRecord(
+                        MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                        sampleRate,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        minBuf,
+                    )
+                }
+                audioRecord = rec
+                if (!isPlaybackMode && AcousticEchoCanceler.isAvailable()) {
+                    runCatching { aec = AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true } }
+                }
+                rec.startRecording()
+
+                _state.update {
+                    it.copy(
+                        statusText = "SenseVoice 高精度离线同传中（${pair.label} · ${if (isPlaybackMode) "内录全双工" else "麦克风"}）",
+                    )
+                }
+
+                val buf = ByteArray(chunkBytes)
+                val floats = FloatArray(windowSamples)
+
+                while (isActive.get() && !Thread.currentThread().isInterrupted) {
+                    val n = rec.read(buf, 0, buf.size)
+                    if (n <= 0) continue
+                    val samples = n / 2
+                    var sumSq = 0.0
+                    for (i in 0 until samples) {
+                        val lo = buf[i * 2].toInt() and 0xFF
+                        val hi = buf[i * 2 + 1].toInt()
+                        val v = ((hi shl 8) or lo) / 32768.0f
+                        floats[i] = v
+                        sumSq += (v * v).toDouble()
+                    }
+                    val rms = kotlin.math.sqrt(sumSq / samples.coerceAtLeast(1)).toFloat()
+                    _state.update { it.copy(micLevel = (rms * 5f).coerceIn(0f, 1f)) }
+
+                    if (!isPlaybackMode && _state.value.antiEchoGate &&
+                        (isTtsSpeaking.get() || System.currentTimeMillis() < ttsEndGuardUntilMs.get())
+                    ) {
+                        continue
+                    }
+
+                    val slice = if (samples == floats.size) floats else floats.copyOf(samples)
+                    vad.acceptWaveform(slice)
+                    if (vad.isSpeechDetected() && _state.value.partialSource.isBlank()) {
+                        _state.update { it.copy(partialSource = "正在聆听整句（SenseVoice 高精度）…") }
+                    }
+                    while (!vad.empty()) {
+                        val seg = vad.front()
+                        vad.pop()
+                        val segSamples = seg.samples
+                        if (segSamples.size < sampleRate / 4) continue
+                        val offStream = recognizer.createStream()
+                        try {
+                            offStream.acceptWaveform(segSamples, sampleRate)
+                            recognizer.decode(offStream)
+                            val rawText = recognizer.getResult(offStream).text.trim()
+                            if (rawText.isNotBlank()) {
+                                _state.update { it.copy(partialSource = rawText, partialTarget = "离线翻译中…") }
+                                val curPair = _state.value.langPair
+                                val useReverse = curPair.isBidirectional && isPrimarilyChinese(rawText)
+                                val activeTranslator = if (useReverse) (reverseTranslator ?: translator) else translator
+                                val ttsLocale = if (useReverse) Locale.US else curPair.dstLocale
+                                val dirTag = if (curPair.isBidirectional) {
+                                    if (useReverse) "SenseVoice·中→英" else "SenseVoice·英→中"
+                                } else {
+                                    "SenseVoice离线"
+                                }
+                                activeTranslator?.translate(rawText)
+                                    ?.addOnSuccessListener { translated ->
+                                        appendEntry(rawText, translated, dirTag)
+                                        _state.update { it.copy(partialSource = "", partialTarget = "") }
+                                        if (_state.value.ttsEnabled) speakOfflineTts(translated, ttsLocale)
+                                    }
+                                    ?.addOnFailureListener {
+                                        _state.update { it.copy(partialSource = "", partialTarget = "") }
+                                    }
+                            } else {
+                                _state.update { it.copy(partialSource = "") }
+                            }
+                        } finally {
+                            runCatching { offStream.release() }
+                        }
+                    }
+                }
+            } catch (e: Throwable) {
+                android.util.Log.e("SenseVoice", "SenseVoice+VAD failed: ${e.message}", e)
+                if (isActive.get()) {
+                    _state.update { it.copy(running = false, statusText = "SenseVoice 运行异常：${e.message}") }
+                    stop()
+                }
+            }
+        }.apply {
+            name = "SenseVoiceVadAsrLoop"
+            isDaemon = true
+            start()
+        }
     }
 
     /**
@@ -794,40 +1059,55 @@ object SimultaneousInterpreter {
         }
     }
 
-    private fun launchSpeechRecognizerLoop(ctx: Context, forceStandard: Boolean = false) {
-        val onDeviceOk = !forceStandard &&
+    private fun launchSpeechRecognizerLoop(
+        ctx: Context,
+        forceStandard: Boolean = false,
+        explicitComponent: ComponentName? = null,
+    ) {
+        val hasExplicit = explicitComponent != null
+        val onDeviceOk = !hasExplicit && !forceStandard &&
             android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
             runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(ctx) }.getOrDefault(false)
-        val cloudOrSysOk = runCatching { SpeechRecognizer.isRecognitionAvailable(ctx) }.getOrDefault(false)
+        val cloudOrSysOk = hasExplicit || runCatching { SpeechRecognizer.isRecognitionAvailable(ctx) }.getOrDefault(false)
         if (!onDeviceOk && !cloudOrSysOk) {
             _state.update {
                 it.copy(
                     running = false,
                     micLevel = 0f,
-                    statusText = "本机未找到系统语音识别引擎（请在系统设置→语音输入中启用 Google 语音识别与合成，或切到 Gemini Live 在线）",
+                    statusText = "本机未找到 Google/系统语音识别服务，请前往「模型管理」下载 SenseVoice 或 Sherpa 模型",
                 )
             }
             isActive.set(false)
             return
         }
         runCatching { speechRecognizer?.destroy() }
-        val sr = if (onDeviceOk && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
-            usingOnDeviceRecognizer = true
-            preferOfflineAsr = true
-            runCatching { SpeechRecognizer.createOnDeviceSpeechRecognizer(ctx) }.getOrElse {
+        val sr = when {
+            explicitComponent != null -> {
+                usingOnDeviceRecognizer = true
+                preferOfflineAsr = !forceStandard
+                runCatching { SpeechRecognizer.createSpeechRecognizer(ctx, explicitComponent) }.getOrElse {
+                    SpeechRecognizer.createSpeechRecognizer(ctx)
+                }
+            }
+            onDeviceOk && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S -> {
+                usingOnDeviceRecognizer = true
+                preferOfflineAsr = true
+                runCatching { SpeechRecognizer.createOnDeviceSpeechRecognizer(ctx) }.getOrElse {
+                    usingOnDeviceRecognizer = false
+                    SpeechRecognizer.createSpeechRecognizer(ctx)
+                }
+            }
+            else -> {
                 usingOnDeviceRecognizer = false
+                preferOfflineAsr = !forceStandard
                 SpeechRecognizer.createSpeechRecognizer(ctx)
             }
-        } else {
-            usingOnDeviceRecognizer = false
-            preferOfflineAsr = !forceStandard
-            SpeechRecognizer.createSpeechRecognizer(ctx)
         }
         speechRecognizer = sr
+        val engineLabel = if (explicitComponent != null) "Google离线" else if (preferOfflineAsr) "离线ASR" else "系统ASR"
         sr.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
-                val modeTag = if (preferOfflineAsr) "离线ASR" else "系统ASR"
-                _state.update { it.copy(statusText = "正在监听（${it.langPair.label} · $modeTag）请直接说话…") }
+                _state.update { it.copy(statusText = "正在监听（${it.langPair.label} · $engineLabel）请直接说话…") }
             }
 
             override fun onBeginningOfSpeech() {
@@ -861,13 +1141,21 @@ object SimultaneousInterpreter {
                 if (text.isNotBlank() && !(_state.value.antiEchoGate && isTtsSpeaking.get())) {
                     _state.update { it.copy(partialSource = text, partialTarget = "离线翻译中…") }
                     val pair = _state.value.langPair
-                    translator?.translate(text)
+                    val useReverse = pair.isBidirectional && isPrimarilyChinese(text)
+                    val activeTranslator = if (useReverse) (reverseTranslator ?: translator) else translator
+                    val ttsLocale = if (useReverse) Locale.US else pair.dstLocale
+                    val dirTag = if (pair.isBidirectional) {
+                        if (useReverse) "$engineLabel·中→英" else "$engineLabel·英→中"
+                    } else {
+                        engineLabel
+                    }
+                    activeTranslator?.translate(text)
                         ?.addOnSuccessListener { translated ->
-                            appendEntry(text, translated, "离线MLKit")
+                            appendEntry(text, translated, dirTag)
                             _state.update { it.copy(partialSource = "", partialTarget = "") }
                             val isPlaybackMode = _state.value.inputSource == InterpretInputSource.PLAYBACK_AUDIO && activeProjection != null
                             if (_state.value.ttsEnabled) {
-                                speakOfflineTts(translated, pair.dstLocale)
+                                speakOfflineTts(translated, ttsLocale)
                                 if (isPlaybackMode && isActive.get()) {
                                     mainHandler.postDelayed({ startListeningOnce(ctx) }, 180L)
                                 }
@@ -1003,10 +1291,17 @@ object SimultaneousInterpreter {
         val pair = _state.value.langPair
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, pair.srcAsrTag)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (pair.isBidirectional) "en-US" else pair.srcAsrTag)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             if (preferOfflineAsr) {
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            }
+            if (pair.isBidirectional && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_DETECTION, true)
+                putStringArrayListExtra(
+                    RecognizerIntent.EXTRA_LANGUAGE_DETECTION_ALLOWED_LANGUAGES,
+                    arrayListOf("zh-CN", "en-US"),
+                )
             }
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             if (isPlaybackMode && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {

@@ -72,10 +72,10 @@ import top.yukonga.miuix.kmp.basic.Text
 fun FiilPlusInterpretScreen(
     onBack: () -> Unit,
     onSummarizeTranscript: ((String) -> Unit)? = null,
+    onOpenModelHub: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val state by SimultaneousInterpreter.state.collectAsState()
-    val dlState by SherpaModelManager.downloadState.collectAsState()
     val listState = rememberLazyListState()
     var manualInput by remember { mutableStateOf("") }
 
@@ -172,6 +172,16 @@ fun FiilPlusInterpretScreen(
                 )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(FiilColors.SurfaceDark)
+                        .border(0.5.dp, FiilColors.Gold, RoundedCornerShape(14.dp))
+                        .clickable { onOpenModelHub() }
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                ) {
+                    Text(text = "模型管理", fontSize = 11.sp, color = FiilColors.Gold)
+                }
                 if (onSummarizeTranscript != null && state.entries.isNotEmpty()) {
                     Box(
                         modifier = Modifier
@@ -228,7 +238,7 @@ fun FiilPlusInterpretScreen(
                 )
                 Spacer(Modifier.height(8.dp))
                 FiilSegmentedPill(
-                    options = listOf("纯离线同传 (Sherpa)", "Gemini Live 在线"),
+                    options = listOf("纯离线同传", "Gemini Live 在线"),
                     selectedIndex = if (state.engine == InterpretEngine.OFFLINE_MLKIT) 0 else 1,
                     onSelect = { idx ->
                         SimultaneousInterpreter.setEngine(
@@ -238,123 +248,41 @@ fun FiilPlusInterpretScreen(
                 )
                 if (state.engine == InterpretEngine.OFFLINE_MLKIT) {
                     Spacer(Modifier.height(8.dp))
-                    val models = SherpaAsrModel.entries
+                    val srcReady = state.langPair.srcMlKit in state.downloadedLangs
+                    val dstReady = state.langPair.dstMlKit in state.downloadedLangs
+                    val pairReady = srcReady && dstReady
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(FiilColors.SurfaceDark)
+                            .border(0.6.dp, FiilColors.GoldTrack, RoundedCornerShape(8.dp))
+                            .clickable { onOpenModelHub() }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        models.forEach { m ->
-                            val selected = state.selectedAsrModel == m
-                            val installed = m in state.availableAsrModels
-                            val isDownloadingThis = dlState.activeModel == m
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(if (selected) FiilColors.Gold.copy(alpha = 0.22f) else FiilColors.SurfaceDark)
-                                    .border(
-                                        0.8.dp,
-                                        if (selected) FiilColors.Gold else FiilColors.GoldTrack,
-                                        RoundedCornerShape(6.dp),
-                                    )
-                                    .clickable {
-                                        if (installed) {
-                                            SimultaneousInterpreter.selectAsrModel(m)
-                                        } else if (dlState.activeModel == null) {
-                                            SherpaModelManager.startDownload(context, m)
-                                        }
-                                    }
-                                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                            ) {
-                                Column {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Text(
-                                            text = (if (installed) "✓ " else "") + m.label,
-                                            fontSize = 11.sp,
-                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                            color = if (selected) FiilColors.Gold else FiilColors.GoldDim,
-                                        )
-                                        if (installed && state.availableAsrModels.size > 1 && !state.running) {
-                                            Text(
-                                                text = "删",
-                                                fontSize = 10.sp,
-                                                color = FiilColors.TextMuted,
-                                                modifier = Modifier
-                                                    .clickable {
-                                                        SherpaModelManager.deleteModel(context, m)
-                                                        Toast.makeText(context, "已删除 ${m.label}", Toast.LENGTH_SHORT).show()
-                                                    }
-                                                    .padding(horizontal = 4.dp),
-                                            )
-                                        } else if (!installed && !isDownloadingThis) {
-                                            Text(
-                                                text = "下载",
-                                                fontSize = 10.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = FiilColors.Gold,
-                                            )
-                                        }
-                                    }
-                                    Text(
-                                        text = when {
-                                            isDownloadingThis -> "下载中 ${(dlState.progress * 100).toInt()}%"
-                                            installed -> m.sizeDesc
-                                            else -> "点击下载 · ${m.sizeDesc}"
-                                        },
-                                        fontSize = 9.sp,
-                                        color = if (installed) FiilColors.GoldDim else FiilColors.TextMuted,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    if (dlState.activeModel != null || dlState.error.isNotBlank()) {
-                        Spacer(Modifier.height(6.dp))
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(FiilColors.SurfaceDark)
-                                .border(
-                                    0.5.dp,
-                                    if (dlState.error.isNotBlank()) FiilColors.Red else FiilColors.GoldTrack,
-                                    RoundedCornerShape(6.dp),
-                                )
-                                .padding(horizontal = 8.dp, vertical = 5.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = if (dlState.error.isNotBlank()) {
-                                    "下载失败：${dlState.error}"
+                                text = "🎙 识别引擎：${state.selectedAsrModel.label}",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = FiilColors.Gold,
+                            )
+                            Text(
+                                text = if (pairReady) {
+                                    "✓ ${state.langPair.label} 离线翻译包已就绪 · 点击切换或管理全部模型"
                                 } else {
-                                    val mbInfo = if (dlState.totalMb > 0f) {
-                                        " (${String.format(java.util.Locale.US, "%.1f/%.0f MB", dlState.downloadedMb, dlState.totalMb)})"
-                                    } else ""
-                                    "${dlState.phase}$mbInfo"
+                                    "⚠ ${state.langPair.label} 离线翻译包未下载 · 点击进入模型中心一键下载"
                                 },
                                 fontSize = 10.sp,
-                                color = if (dlState.error.isNotBlank()) FiilColors.Red else FiilColors.Gold,
-                                modifier = Modifier.weight(1f),
+                                color = if (pairReady) FiilColors.Green else FiilColors.GoldDim,
                             )
-                            if (dlState.activeModel != null) {
-                                Text(
-                                    text = "取消",
-                                    fontSize = 10.sp,
-                                    color = FiilColors.Red,
-                                    modifier = Modifier
-                                        .clickable { SherpaModelManager.cancelDownload() }
-                                        .padding(start = 8.dp),
-                                )
-                            }
                         }
+                        Text(text = "管理 ›", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = FiilColors.Gold)
                     }
                 }
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(8.dp))
 
                 // 语种快捷切换：顶部首推「中↔英 双向自动互译」通栏按钮 + 下方 6 个单向锁定快捷项
                 val autoPair = LangPair.ZH_EN_AUTO
@@ -425,68 +353,7 @@ fun FiilPlusInterpretScreen(
                     }
                 }
 
-                Spacer(Modifier.height(10.dp))
-
-                // ── 离线语言包下载状态与一键下载按钮（仅离线引擎显示）──────────────
-                if (state.engine == InterpretEngine.OFFLINE_MLKIT) {
-                    val srcReady = state.langPair.srcMlKit in state.downloadedLangs
-                    val dstReady = state.langPair.dstMlKit in state.downloadedLangs
-                    val pairReady = srcReady && dstReady
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (pairReady) FiilColors.SurfaceDark else FiilColors.Gold.copy(alpha = 0.12f))
-                            .border(
-                                0.5.dp,
-                                if (pairReady) FiilColors.GoldTrack else FiilColors.Gold,
-                                RoundedCornerShape(8.dp),
-                            )
-                            .padding(horizontal = 10.dp, vertical = 7.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = when {
-                                    state.downloadingModels -> "正在下载 ${state.langPair.label} 离线包…"
-                                    pairReady -> "✓ ${state.langPair.label} 离线包已就绪（可断网使用）"
-                                    else -> "${state.langPair.label} 离线包未下载（首次约 30MB）"
-                                },
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = if (pairReady) FiilColors.Green else FiilColors.Gold,
-                            )
-                            if (!pairReady && !state.downloadingModels) {
-                                Text(
-                                    text = "首次需联网（可访问 Google）下载一次，之后永久离线",
-                                    fontSize = 10.sp,
-                                    color = FiilColors.TextMuted,
-                                )
-                            }
-                        }
-                        if (!pairReady) {
-                            Spacer(Modifier.width(8.dp))
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(if (state.downloadingModels) FiilColors.GoldTrack else FiilColors.Gold)
-                                    .clickable(enabled = !state.downloadingModels) {
-                                        SimultaneousInterpreter.downloadLangPairModels(state.langPair)
-                                    }
-                                    .padding(horizontal = 10.dp, vertical = 5.dp),
-                            ) {
-                                Text(
-                                    text = if (state.downloadingModels) "下载中…" else "下载离线包",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = FiilColors.DarkOnGold,
-                                )
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(10.dp))
-                }
+                Spacer(Modifier.height(8.dp))
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
