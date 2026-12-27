@@ -253,12 +253,11 @@ fun FiilPlusF048App(
                 currentTab = currentTab,
                 onConnectClick = { showBleDialog = true },
                 onRefreshClick = {
-                    if (state.connected) {
+                    DirectBleF048Manager.syncWithSystemBluetooth(context, allowSwitch = true)
+                    if (state.connected && !state.isGenericHeadset) {
                         DirectBleF048Manager.queryAllStates()
-                        Toast.makeText(context, "已刷新耳机状态", Toast.LENGTH_SHORT).show()
-                    } else {
-                        showBleDialog = true
                     }
+                    Toast.makeText(context, "已同步当前系统蓝牙耳机状态", Toast.LENGTH_SHORT).show()
                 },
             )
 
@@ -2565,10 +2564,13 @@ private fun BleConnectDialog(
         }
     }
 
-    // 打开弹窗时若已有权限且未连接，自动刷新手机已配对的 FIIL 耳机并开始扫描
+    // 打开弹窗时无条件刷新手机已配对/当前在连的全部蓝牙耳机（即使当前已连接，也能立刻看到新耳机并切换）
     LaunchedEffect(Unit) {
-        if (DirectBleF048Manager.missingBlePermissions(context).isEmpty() && !state.connected && !state.scanning) {
-            DirectBleF048Manager.startScan(context)
+        if (DirectBleF048Manager.missingBlePermissions(context).isEmpty()) {
+            DirectBleF048Manager.syncWithSystemBluetooth(context, allowSwitch = false)
+            if (!state.scanning) {
+                DirectBleF048Manager.startScan(context)
+            }
         }
     }
 
@@ -2614,10 +2616,13 @@ private fun BleConnectDialog(
             FiilGoldDivider()
             Spacer(Modifier.height(10.dp))
 
-            // ── 已配对与附近发现的耳机列表（FIIL 优先 + 全品牌通用蓝牙耳机）────────────
+            // ── 已配对与附近发现的耳机列表（当前系统在连优先 → FIIL → 其他品牌）─────────
             val displayList = state.scannedDevices
-                .sortedByDescending { it.isFiil }
-                .take(8)
+                .sortedWith(
+                    compareByDescending<moe.chenxy.fiilpods.f048.ScannedBleDevice> { it.name.contains("当前在连") }
+                        .thenByDescending { it.isFiil },
+                )
+                .take(10)
 
             if (displayList.isEmpty()) {
                 Box(
