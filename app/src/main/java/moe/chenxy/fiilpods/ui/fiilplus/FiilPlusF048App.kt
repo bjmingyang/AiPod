@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -77,6 +78,9 @@ import moe.chenxy.fiilpods.f048.AiTranscribeClient
 import moe.chenxy.fiilpods.f048.DirectBleF048Manager
 import moe.chenxy.fiilpods.f048.F048DirectState
 import moe.chenxy.fiilpods.f048.F048RecordingProtocol
+import moe.chenxy.fiilpods.f048.HeadsetProfileConfig
+import moe.chenxy.fiilpods.f048.HeadsetProfileKind
+import moe.chenxy.fiilpods.f048.resolveHeadsetProfile
 import top.yukonga.miuix.kmp.basic.Text
 import java.io.File
 import java.text.SimpleDateFormat
@@ -104,8 +108,23 @@ fun FiilPlusF048App(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val state by DirectBleF048Manager.state.collectAsState()
+    val profile = remember(state.connected, state.isGenericHeadset, state.earType, state.deviceName) {
+        resolveHeadsetProfile(state)
+    }
+    val visibleTabs = remember(profile.showStyleTab) {
+        if (profile.showStyleTab) {
+            listOf(FiilPlusTab.HOME, FiilPlusTab.VOICE, FiilPlusTab.STYLE, FiilPlusTab.SET)
+        } else {
+            listOf(FiilPlusTab.HOME, FiilPlusTab.VOICE, FiilPlusTab.SET)
+        }
+    }
 
     var currentTab by remember { mutableStateOf(FiilPlusTab.HOME) }
+    LaunchedEffect(visibleTabs) {
+        if (currentTab !in visibleTabs) {
+            currentTab = FiilPlusTab.HOME
+        }
+    }
     var showBleDialog by remember { mutableStateOf(false) }
     var showAiResultDialog by remember { mutableStateOf(false) }
     var showInterpretScreen by remember { mutableStateOf(false) }
@@ -257,32 +276,56 @@ fun FiilPlusF048App(
             // ── 顶部原厂风格深色标题栏 ───────────────────────────────────────────
             FiilPlusTopBar(
                 state = state,
+                profile = profile,
                 currentTab = currentTab,
                 onConnectClick = { showBleDialog = true },
                 onRefreshClick = {
                     DirectBleF048Manager.syncWithSystemBluetooth(context, allowSwitch = true)
-                    if (state.connected && !state.isGenericHeadset) {
-                        DirectBleF048Manager.queryAllStates()
+                    if (state.connected) {
+                        if (state.isGenericHeadset) {
+                            DirectBleF048Manager.refreshGenericStatus(context, probeBasFallback = true)
+                        } else {
+                            DirectBleF048Manager.queryAllStates()
+                        }
                     }
-                    Toast.makeText(context, "已同步当前系统蓝牙耳机状态", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, "已同步当前耳机状态与电量", Toast.LENGTH_SHORT).show()
                 },
             )
 
-            // ── 中间内容区 ──────────────────────────────────────────────────────
+            // ── 中间内容区（按 HeadsetProfile 动态路由不同配置页面）────────────────
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth(),
             ) {
                 when (currentTab) {
-                    FiilPlusTab.HOME -> FiilPlusHomeTab(
-                        state = state,
-                        onConnectClick = { showBleDialog = true },
-                        onOpenStyle = { currentTab = FiilPlusTab.STYLE },
-                        onOpenSet = { currentTab = FiilPlusTab.SET },
-                    )
+                    FiilPlusTab.HOME -> when (profile.kind) {
+                        HeadsetProfileKind.FIIL_F048,
+                        HeadsetProfileKind.FIIL_MATE -> FiilPlusHomeTab(
+                            state = state,
+                            profile = profile,
+                            onConnectClick = { showBleDialog = true },
+                            onOpenStyle = { currentTab = FiilPlusTab.STYLE },
+                            onOpenSet = { currentTab = FiilPlusTab.SET },
+                        )
+                        HeadsetProfileKind.GENERIC_BT -> GenericBluetoothHomeTab(
+                            state = state,
+                            profile = profile,
+                            onConnectClick = { showBleDialog = true },
+                            onOpenInterpret = { showInterpretScreen = true },
+                            onOpenScene = { activeRecordingScene = it },
+                            onOpenModelHub = { showModelHubScreen = true },
+                        )
+                        HeadsetProfileKind.NONE -> DisconnectedHomeTab(
+                            onConnectClick = { showBleDialog = true },
+                            onOpenInterpret = { showInterpretScreen = true },
+                            onOpenScene = { activeRecordingScene = it },
+                            onOpenModelHub = { showModelHubScreen = true },
+                        )
+                    }
                     FiilPlusTab.VOICE -> FiilPlusVoiceTab(
                         state = state,
+                        profile = profile,
                         onConnectClick = { showBleDialog = true },
                         onTranscribeFile = { startAiTranscribe(it) },
                         onImportAudio = { audioPickerLauncher.launch("audio/*") },
@@ -296,20 +339,23 @@ fun FiilPlusF048App(
                     FiilPlusTab.STYLE -> FiilPlusStyleTab(state = state)
                     FiilPlusTab.SET -> FiilPlusSetTab(
                         state = state,
+                        profile = profile,
                         aiConfig = aiConfig,
                         onSaveAiConfig = { cfg ->
                             aiConfig = cfg
                             AiTranscribeClient.saveConfig(context, cfg)
                             Toast.makeText(context, "AI 模型配置已保存", Toast.LENGTH_SHORT).show()
                         },
+                        onConnectClick = { showBleDialog = true },
                         onOpenModelHub = { showModelHubScreen = true },
                         onSwitchToMiuixMode = onSwitchToMiuixMode,
                     )
                 }
             }
 
-            // ── 底部 4-Tab 黑金导航栏 ────────────────────────────────────────────
+            // ── 底部动态黑金导航栏（FIIL 4-Tab / 通用与未连接 3-Tab）────────────────
             FiilPlusBottomBar(
+                tabs = visibleTabs,
                 currentTab = currentTab,
                 liveRecording = state.liveRecording,
                 onSelect = { currentTab = it },
@@ -347,6 +393,7 @@ fun FiilPlusF048App(
 @Composable
 private fun FiilPlusTopBar(
     state: F048DirectState,
+    profile: HeadsetProfileConfig,
     currentTab: FiilPlusTab,
     onConnectClick: () -> Unit,
     onRefreshClick: () -> Unit,
@@ -360,7 +407,10 @@ private fun FiilPlusTopBar(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Box(
                 modifier = Modifier
                     .size(8.dp)
@@ -374,16 +424,20 @@ private fun FiilPlusTopBar(
                     ),
             )
             Spacer(Modifier.width(8.dp))
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = state.deviceName.ifBlank { "AiPod · 蓝牙AI助手" },
                     fontSize = 17.sp,
                     fontWeight = FontWeight.Bold,
                     color = FiilColors.Gold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 Text(
                     text = when {
-                        state.connected -> "已连接 · 蓝牙状态正常"
+                        state.connected && profile.kind == HeadsetProfileKind.GENERIC_BT ->
+                            "已连接 · ${profile.profileBadge}${state.genericBattery?.let { " · 电量 $it%" } ?: ""}"
+                        state.connected -> "已连接 · ${profile.profileBadge}"
                         state.connecting -> "正在自动连接耳机..."
                         else -> "未连接 · 点击右侧选择耳机"
                     },
@@ -394,6 +448,7 @@ private fun FiilPlusTopBar(
                 )
             }
         }
+        Spacer(Modifier.width(8.dp))
 
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -436,6 +491,7 @@ private fun FiilPlusTopBar(
 
 @Composable
 private fun FiilPlusBottomBar(
+    tabs: List<FiilPlusTab>,
     currentTab: FiilPlusTab,
     liveRecording: Boolean,
     onSelect: (FiilPlusTab) -> Unit,
@@ -459,7 +515,7 @@ private fun FiilPlusBottomBar(
                 .padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            FiilPlusTab.entries.forEach { tab ->
+            tabs.forEach { tab ->
                 val active = tab == currentTab
                 Column(
                     modifier = Modifier
@@ -499,6 +555,7 @@ private fun FiilPlusBottomBar(
 @Composable
 private fun FiilPlusHomeTab(
     state: F048DirectState,
+    profile: HeadsetProfileConfig,
     onConnectClick: () -> Unit,
     onOpenStyle: () -> Unit,
     onOpenSet: () -> Unit,
@@ -526,7 +583,7 @@ private fun FiilPlusHomeTab(
             .padding(horizontal = 12.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // ── Hero 主视觉区：左侧 FIIL GS Links 品牌字标，右侧官方耳机产品图 ──────
+        // ── Hero 主视觉区：左侧 FIIL 型号字标，右侧按 earType 加载官方产品图 ─────
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -536,22 +593,14 @@ private fun FiilPlusHomeTab(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = when {
-                        !state.connected -> "AiPod"
-                        state.isGenericHeadset -> "通用蓝牙"
-                        else -> "FIIL"
-                    },
-                    fontSize = if (state.connected && state.isGenericHeadset) 28.sp else 34.sp,
+                    text = profile.brandTitle,
+                    fontSize = 34.sp,
                     fontWeight = FontWeight.Black,
-                    letterSpacing = if (state.connected && state.isGenericHeadset) 1.sp else 3.sp,
+                    letterSpacing = 3.sp,
                     color = FiilColors.Gold,
                 )
                 Text(
-                    text = when {
-                        !state.connected -> "蓝牙 AI 助手"
-                        state.isGenericHeadset -> state.deviceName.ifBlank { "蓝牙耳机" }
-                        else -> "GS Links"
-                    },
+                    text = profile.modelSubtitle,
                     fontSize = 18.sp,
                     fontWeight = FontWeight.Light,
                     letterSpacing = 1.sp,
@@ -569,20 +618,15 @@ private fun FiilPlusHomeTab(
                         .padding(horizontal = 10.dp, vertical = 4.dp),
                 ) {
                     Text(
-                        text = when {
-                            state.connected && state.isGenericHeadset ->
-                                "通用蓝牙模式${state.genericBattery?.let { " · 电量 $it%" } ?: " · 在线"}"
-                            state.connected -> "固件 v${state.firmware.ifBlank { "--" }} · 在线"
-                            else -> "点击连接耳机"
-                        },
+                        text = "固件 v${state.firmware.ifBlank { "--" }} · ${profile.profileBadge}",
                         fontSize = 11.sp,
                         color = FiilColors.Gold,
                     )
                 }
             }
             Image(
-                painter = painterResource(id = R.drawable.fiil_earphones_gs_links),
-                contentDescription = "FIIL GS Links",
+                painter = painterResource(id = profile.productDrawableRes ?: R.drawable.fiil_earphones_gs_links),
+                contentDescription = "${profile.brandTitle} ${profile.modelSubtitle}",
                 modifier = Modifier
                     .size(136.dp)
                     .clickable { onConnectClick() },
@@ -590,7 +634,7 @@ private fun FiilPlusHomeTab(
             )
         }
 
-        // ── 三环香槟金电量 + 双耳录音剩余空间大卡片 ─────────────────────────────
+        // ── 三环香槟金电量（仅 F048 显示双耳录音剩余空间）────────────────────────
         FiilCard(contentPadding = 16.dp) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -601,7 +645,9 @@ private fun FiilPlusHomeTab(
                     symbol = "L",
                     title = "左耳机",
                     subtitle1 = estHours(state.batteryLeft),
-                    subtitle2 = state.surplusLeftMin?.let { "录剩 ${it}m" } ?: "录剩 --",
+                    subtitle2 = if (profile.hasOnboardRecording) {
+                        state.surplusLeftMin?.let { "录剩 ${it}m" } ?: "录剩 --"
+                    } else null,
                     modifier = Modifier.weight(1f),
                 )
                 SuperCircleBatteryRing(
@@ -609,7 +655,9 @@ private fun FiilPlusHomeTab(
                     symbol = "R",
                     title = "右耳机",
                     subtitle1 = estHours(state.batteryRight),
-                    subtitle2 = state.surplusRightMin?.let { "录剩 ${it}m" } ?: "录剩 --",
+                    subtitle2 = if (profile.hasOnboardRecording) {
+                        state.surplusRightMin?.let { "录剩 ${it}m" } ?: "录剩 --"
+                    } else null,
                     modifier = Modifier.weight(1f),
                 )
                 SuperCircleBatteryRing(
@@ -623,13 +671,17 @@ private fun FiilPlusHomeTab(
             }
             Spacer(Modifier.height(14.dp))
             Text(
-                text = "ⓘ 取出耳机时更新充电盒电量 · 录音剩余空间按 16kbps Opus 估算",
+                text = if (profile.hasOnboardRecording) {
+                    "ⓘ 取出耳机时更新充电盒电量 · 录音剩余空间按 16kbps Opus 估算"
+                } else {
+                    "ⓘ 取出耳机时更新充电盒电量 · 按当前机型自动加载 FIIL 原厂配置"
+                },
                 fontSize = 11.sp,
                 color = FiilColors.Gold.copy(alpha = 0.72f),
             )
         }
 
-        // ── 耳机状态快捷栏（复刻 v_function_bg 88dp 卡片）───────────────────────
+        // ── 耳机状态快捷栏（按能力表动态显示）───────────────────────────────────
         FiilCard(contentPadding = 14.dp) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -654,88 +706,98 @@ private fun FiilPlusHomeTab(
                     modifier = Modifier.weight(1f),
                     horizontalArrangement = Arrangement.SpaceAround,
                 ) {
-                    HomeStatusBadge(
-                        glyph = "⇄",
-                        label = "蓝牙畅连",
-                        active = state.multipoint == true,
-                        onClick = {
-                            if (state.connected) {
-                                DirectBleF048Manager.setMultipoint(state.multipoint != true)
-                            } else onConnectClick()
-                        },
-                    )
-                    HomeStatusBadge(
-                        glyph = "MS",
-                        label = "低延时模式",
-                        active = (state.lowLatency ?: 0) != 0,
-                        onClick = {
-                            if (state.connected) {
-                                DirectBleF048Manager.setLowLatency((state.lowLatency ?: 0) == 0)
-                            } else onConnectClick()
-                        },
-                    )
-                    HomeStatusBadge(
-                        glyph = "♫",
-                        label = eqName,
-                        active = true,
-                        onClick = onOpenStyle,
-                    )
-                    HomeStatusBadge(
-                        glyph = "♪",
-                        label = toneShort,
-                        active = (state.toneVolume ?: 1) != 3,
-                        onClick = onOpenSet,
-                    )
+                    if (profile.hasMultipoint) {
+                        HomeStatusBadge(
+                            glyph = "⇄",
+                            label = "蓝牙畅连",
+                            active = state.multipoint == true,
+                            onClick = {
+                                if (state.connected) {
+                                    DirectBleF048Manager.setMultipoint(state.multipoint != true)
+                                } else onConnectClick()
+                            },
+                        )
+                    }
+                    if (profile.hasLowLatency) {
+                        HomeStatusBadge(
+                            glyph = "MS",
+                            label = "低延时模式",
+                            active = (state.lowLatency ?: 0) != 0,
+                            onClick = {
+                                if (state.connected) {
+                                    DirectBleF048Manager.setLowLatency((state.lowLatency ?: 0) == 0)
+                                } else onConnectClick()
+                            },
+                        )
+                    }
+                    if (profile.hasHardwareEq) {
+                        HomeStatusBadge(
+                            glyph = "♫",
+                            label = eqName,
+                            active = true,
+                            onClick = onOpenStyle,
+                        )
+                    }
+                    if (profile.hasToneVolume) {
+                        HomeStatusBadge(
+                            glyph = "♪",
+                            label = toneShort,
+                            active = (state.toneVolume ?: 1) != 3,
+                            onClick = onOpenSet,
+                        )
+                    }
                 }
             }
         }
 
-        // ── LDAC 高清解码卡片（复刻 v_la_bg）────────────────────────────────────
-        FiilCard(contentPadding = 16.dp) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .border(1.dp, FiilColors.Gold, RoundedCornerShape(4.dp))
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                    ) {
+        // ── LDAC 高清解码卡片（仅支持 LDAC 的机型显示）──────────────────────────
+        if (profile.hasLdacCard) {
+            FiilCard(contentPadding = 16.dp) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .border(1.dp, FiilColors.Gold, RoundedCornerShape(4.dp))
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = "LDAC",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Black,
+                                color = FiilColors.Gold,
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
                         Text(
-                            text = "LDAC",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Black,
+                            text = "Hi-Res Wireless 高清解码",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
                             color = FiilColors.Gold,
                         )
                     }
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = "Hi-Res Wireless 高清解码",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = FiilColors.Gold,
-                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(FiilColors.SurfaceDark)
+                            .border(0.5.dp, FiilColors.GoldTrack, RoundedCornerShape(10.dp))
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                    ) {
+                        Text(text = "需原厂激活码", fontSize = 10.sp, color = FiilColors.GoldDim)
+                    }
                 }
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(FiilColors.SurfaceDark)
-                        .border(0.5.dp, FiilColors.GoldTrack, RoundedCornerShape(10.dp))
-                        .padding(horizontal = 8.dp, vertical = 3.dp),
-                ) {
-                    Text(text = "需原厂激活码", fontSize = 10.sp, color = FiilColors.GoldDim)
-                }
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = "LDAC 激活后可选择开启或关闭，耳机可能会重连。当前原厂签名服务器已停摆，未激活设备将自动使用 AAC/SBC 稳定连接。",
+                    fontSize = 11.sp,
+                    color = FiilColors.Gold.copy(alpha = 0.72f),
+                    lineHeight = 16.sp,
+                )
             }
-            Spacer(Modifier.height(10.dp))
-            Text(
-                text = "LDAC 激活后可选择开启或关闭，耳机可能会重连。当前原厂签名服务器已停摆，未激活设备将自动使用 AAC/SBC 稳定连接。",
-                fontSize = 11.sp,
-                color = FiilColors.Gold.copy(alpha = 0.72f),
-                lineHeight = 16.sp,
-            )
         }
     }
 }
@@ -790,6 +852,7 @@ private fun HomeStatusBadge(
 @Composable
 private fun FiilPlusVoiceTab(
     state: F048DirectState,
+    profile: HeadsetProfileConfig,
     onConnectClick: () -> Unit,
     onTranscribeFile: (File) -> Unit,
     onImportAudio: () -> Unit,
@@ -799,13 +862,19 @@ private fun FiilPlusVoiceTab(
     onShowLastAiResult: (() -> Unit)?,
 ) {
     var searchQuery by remember { mutableStateOf("") }
-    var filterTab by remember { mutableIntStateOf(0) } // 0=全部, 1=会议, 2=通话, 3=现场, 4=耳机内录
+    var filterTab by remember { mutableIntStateOf(0) } // 0=全部, 1=会议, 2=通话, 3=现场, 4=耳机内录(仅F048)
     var sortDesc by remember { mutableStateOf(true) }
     var showScenePicker by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<File?>(null) }
     var renameDraft by remember { mutableStateOf("") }
     var deleteTarget by remember { mutableStateOf<File?>(null) }
     val context = LocalContext.current
+
+    LaunchedEffect(profile.hasOnboardRecording) {
+        if (!profile.hasOnboardRecording && filterTab == 4) {
+            filterTab = 0
+        }
+    }
 
     val pulse = rememberInfiniteTransition(label = "rec_pulse")
     val pulseScale by pulse.animateFloat(
@@ -828,13 +897,17 @@ private fun FiilPlusVoiceTab(
             }
             .let { list -> if (sortDesc) list.sortedByDescending { it.lastModified() } else list.sortedBy { it.lastModified() } }
     }
-    val filteredOnboard = remember(state.deviceFiles, searchQuery) {
-        state.deviceFiles
-            .filter { searchQuery.isBlank() || it.name.contains(searchQuery, ignoreCase = true) }
+    val filteredOnboard = remember(state.deviceFiles, searchQuery, profile.hasOnboardRecording) {
+        if (!profile.hasOnboardRecording) {
+            emptyList()
+        } else {
+            state.deviceFiles
+                .filter { searchQuery.isBlank() || it.name.contains(searchQuery, ignoreCase = true) }
+        }
     }
 
     val showLocal = filterTab != 4
-    val showOnboard = filterTab == 0 || filterTab == 4
+    val showOnboard = profile.hasOnboardRecording && (filterTab == 0 || filterTab == 4)
     val hasAnyItems = (showLocal && filteredLocal.isNotEmpty()) || (showOnboard && filteredOnboard.isNotEmpty())
 
     Column(
@@ -902,7 +975,11 @@ private fun FiilPlusVoiceTab(
                             .clickable { onOpenAiSettings() }
                             .padding(horizontal = 8.dp, vertical = 3.dp),
                     ) {
-                        Text(text = "AI/录音设置", fontSize = 11.sp, color = FiilColors.GoldDim)
+                        Text(
+                            text = if (profile.hasOnboardRecording) "AI/录音设置" else "AI 设置",
+                            fontSize = 11.sp,
+                            color = FiilColors.GoldDim,
+                        )
                     }
                 }
             }
@@ -942,21 +1019,23 @@ private fun FiilPlusVoiceTab(
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
-                Box(
-                    modifier = Modifier
-                        .height(36.dp)
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(FiilColors.SurfaceDark)
-                        .border(0.5.dp, FiilColors.Gold, RoundedCornerShape(18.dp))
-                        .clickable {
-                            if (state.connected) {
-                                DirectBleF048Manager.refreshDeviceFileList()
-                            } else onConnectClick()
-                        }
-                        .padding(horizontal = 12.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(text = "刷新耳机", fontSize = 12.sp, color = FiilColors.Gold)
+                if (profile.hasOnboardRecording) {
+                    Box(
+                        modifier = Modifier
+                            .height(36.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(FiilColors.SurfaceDark)
+                            .border(0.5.dp, FiilColors.Gold, RoundedCornerShape(18.dp))
+                            .clickable {
+                                if (state.connected) {
+                                    DirectBleF048Manager.refreshDeviceFileList()
+                                } else onConnectClick()
+                            }
+                            .padding(horizontal = 12.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(text = "刷新耳机", fontSize = 12.sp, color = FiilColors.Gold)
+                    }
                 }
                 Box(
                     modifier = Modifier
@@ -1018,10 +1097,15 @@ private fun FiilPlusVoiceTab(
 
             Spacer(Modifier.height(8.dp))
 
-            // ── 分类标签栏（复刻原版 F48RecordingTitleBean 场景分类）────────────────
+            // ── 分类标签栏（仅 F048 显示「耳机内录」分类）──────────────────────────
+            val filterOptions = if (profile.hasOnboardRecording) {
+                listOf("全部", "会议", "通话", "现场", "耳机内录")
+            } else {
+                listOf("全部", "会议", "通话", "现场")
+            }
             FiilSegmentedPill(
-                options = listOf("全部", "会议", "通话", "现场", "耳机内录"),
-                selectedIndex = filterTab,
+                options = filterOptions,
+                selectedIndex = filterTab.coerceIn(0, filterOptions.lastIndex),
                 onSelect = { filterTab = it },
             )
 
@@ -1082,9 +1166,12 @@ private fun FiilPlusVoiceTab(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceEvenly,
                     ) {
-                        VoiceEmptyGuideItem(dotColor = FiilColors.Red, title = "蓝牙实时录音\n点1下红点")
+                        VoiceEmptyGuideItem(dotColor = FiilColors.Red, title = "三场景录音\n点下方红点")
                         VoiceEmptyGuideItem(dotColor = FiilColors.Gold, title = "AI 转写摘要\n点列表AI键")
-                        VoiceEmptyGuideItem(dotColor = FiilColors.GoldDim, title = "耳机独立内录\n按2秒后刷新")
+                        VoiceEmptyGuideItem(
+                            dotColor = FiilColors.GoldDim,
+                            title = if (profile.hasOnboardRecording) "耳机独立内录\n按2秒后刷新" else "同声传译\n离线/双向互译",
+                        )
                     }
                 }
             } else {
@@ -1881,11 +1968,14 @@ private fun MediaIconBtn(
 @Composable
 private fun FiilPlusSetTab(
     state: F048DirectState,
+    profile: HeadsetProfileConfig,
     aiConfig: AiTranscribeClient.Config,
     onSaveAiConfig: (AiTranscribeClient.Config) -> Unit,
+    onConnectClick: () -> Unit,
     onOpenModelHub: () -> Unit,
     onSwitchToMiuixMode: (() -> Unit)?,
 ) {
+    val context = LocalContext.current
     val scroll = rememberScrollState()
     var earTab by remember { mutableIntStateOf(0) } // 0=左耳按键, 1=右耳按键
     var editingKeySlot by remember { mutableStateOf<F048RecordingProtocol.KeySlot?>(null) }
@@ -1925,179 +2015,261 @@ private fun FiilPlusSetTab(
             .padding(horizontal = 12.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // ── Card 1: 自定义按键操作（复刻 layout_custome_keys）─────────────────────
-        FiilCard(contentPadding = 16.dp) {
-            Text(
-                text = "自定义按键操作",
-                fontSize = 16.sp,
-                fontWeight = FontWeight.Medium,
-                color = FiilColors.Gold,
-            )
-            Spacer(Modifier.height(4.dp))
-            Text(
-                text = "您可以分别自定义左右耳单击、双击、三击对应的操作。",
-                fontSize = 11.sp,
-                color = FiilColors.Gold.copy(alpha = 0.78f),
-            )
-            Spacer(Modifier.height(10.dp))
-            FiilGoldDivider()
-            Spacer(Modifier.height(12.dp))
-
-            FiilSegmentedPill(
-                options = listOf("左耳按键", "右耳按键"),
-                selectedIndex = earTab,
-                onSelect = { earTab = it },
-            )
-            Spacer(Modifier.height(10.dp))
-
-            activeSlots.forEachIndexed { index, slot ->
-                val gestureName = when (slot.keyIndex) {
-                    1, 2 -> "点1下"
-                    3, 4 -> "点2下"
-                    else -> "点3下"
+        // ── 通用蓝牙专属配置卡（仅非 FIIL 耳机显示，全部选项真实生效）─────────────
+        if (profile.kind == HeadsetProfileKind.GENERIC_BT) {
+            FiilCard(contentPadding = 16.dp) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "通用蓝牙设备配置",
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = FiilColors.Gold,
+                        )
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            text = "当前设备：${profile.brandTitle}（已自动隐藏不兼容的 FIIL 硬件开关）",
+                            fontSize = 11.sp,
+                            color = FiilColors.Gold.copy(alpha = 0.78f),
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(FiilColors.SurfaceDark)
+                            .border(0.5.dp, FiilColors.Gold, RoundedCornerShape(12.dp))
+                            .clickable { onConnectClick() }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                    ) {
+                        Text(text = "切换耳机", fontSize = 11.sp, color = FiilColors.Gold)
+                    }
                 }
-                val actionId = state.touchKeys[slot.keyIndex] ?: 0
-                val actionName = F048RecordingProtocol.KEY_ACTIONS[actionId] ?: "动作#$actionId"
+                Spacer(Modifier.height(10.dp))
+                FiilGoldDivider()
+                Spacer(Modifier.height(10.dp))
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable(enabled = state.connected) { editingKeySlot = slot }
-                        .padding(vertical = 12.dp),
+                        .clickable { DirectBleF048Manager.openSystemBluetoothSettings(context) }
+                        .padding(vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(text = "打开系统蓝牙详情设置", fontSize = 13.sp, color = FiilColors.TextWhite)
+                        Text(text = "在系统中配置 AAC/SBC/LDAC、通话音频、设备改名等", fontSize = 10.sp, color = FiilColors.TextMuted)
+                    }
+                    Text(text = "前往 ›", fontSize = 12.sp, color = FiilColors.Gold)
+                }
+                FiilGoldDivider(alpha = 0.3f)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            if (!DirectBleF048Manager.openSystemAudioEffects(context)) {
+                                Toast.makeText(context, "未找到系统音效面板", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                        .padding(vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(text = "系统音效 / 杜比均衡器", fontSize = 13.sp, color = FiilColors.TextWhite)
+                        Text(text = "拉起手机系统自带音效面板（对所有蓝牙耳机真实生效）", fontSize = 10.sp, color = FiilColors.TextMuted)
+                    }
+                    Text(text = "打开 ›", fontSize = 12.sp, color = FiilColors.Gold)
+                }
+            }
+        }
+
+        // ── Card 1: 自定义按键操作（仅支持按键自定义的 FIIL 机型显示）─────────────
+        if (profile.hasTouchKeys) {
+            FiilCard(contentPadding = 16.dp) {
+                Text(
+                    text = "自定义按键操作",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = FiilColors.Gold,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "您可以分别自定义左右耳单击、双击、三击对应的操作。",
+                    fontSize = 11.sp,
+                    color = FiilColors.Gold.copy(alpha = 0.78f),
+                )
+                Spacer(Modifier.height(10.dp))
+                FiilGoldDivider()
+                Spacer(Modifier.height(12.dp))
+
+                FiilSegmentedPill(
+                    options = listOf("左耳按键", "右耳按键"),
+                    selectedIndex = earTab,
+                    onSelect = { earTab = it },
+                )
+                Spacer(Modifier.height(10.dp))
+
+                activeSlots.forEachIndexed { index, slot ->
+                    val gestureName = when (slot.keyIndex) {
+                        1, 2 -> "点1下"
+                        3, 4 -> "点2下"
+                        else -> "点3下"
+                    }
+                    val actionId = state.touchKeys[slot.keyIndex] ?: 0
+                    val actionName = F048RecordingProtocol.KEY_ACTIONS[actionId] ?: "动作#$actionId"
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = state.connected) { editingKeySlot = slot }
+                            .padding(vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = gestureName,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = FiilColors.Gold,
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(text = actionName, fontSize = 13.sp, color = FiilColors.TextWhite)
+                            Spacer(Modifier.width(8.dp))
+                            Text(text = "›", fontSize = 16.sp, color = FiilColors.Gold)
+                        }
+                    }
+                    if (index < activeSlots.lastIndex) {
+                        FiilGoldDivider(alpha = 0.35f)
+                    }
+                }
+            }
+        }
+
+        // ── Card 2: 蓝牙畅连（仅支持畅连的 FIIL 机型显示）────────────────────────
+        if (profile.hasMultipoint) {
+            FiilCard(contentPadding = 16.dp) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text(
-                        text = gestureName,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = FiilColors.Gold,
+                    Text(text = "蓝牙畅连", fontSize = 16.sp, fontWeight = FontWeight.Medium, color = FiilColors.Gold)
+                    FiilGoldSwitch(
+                        checked = state.multipoint == true,
+                        enabled = state.connected,
+                        onCheckedChange = { DirectBleF048Manager.setMultipoint(it) },
                     )
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(text = actionName, fontSize = 13.sp, color = FiilColors.TextWhite)
-                        Spacer(Modifier.width(8.dp))
-                        Text(text = "›", fontSize = 16.sp, color = FiilColors.Gold)
-                    }
                 }
-                if (index < activeSlots.lastIndex) {
-                    FiilGoldDivider(alpha = 0.35f)
+                Spacer(Modifier.height(8.dp))
+                FiilGoldDivider()
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "FIIL 耳机支持同时连接 2 个蓝牙设备；开启时与 LDAC 及板载录音功能互斥。",
+                    fontSize = 11.sp,
+                    color = FiilColors.Gold.copy(alpha = 0.78f),
+                    lineHeight = 16.sp,
+                )
+            }
+        }
+
+        // ── Card 3: 低延时模式（仅 FIIL 机型显示）────────────────────────────────
+        if (profile.hasLowLatency) {
+            FiilCard(contentPadding = 16.dp) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(text = "低延时模式", fontSize = 16.sp, fontWeight = FontWeight.Medium, color = FiilColors.Gold)
+                    FiilGoldSwitch(
+                        checked = (state.lowLatency ?: 0) != 0,
+                        enabled = state.connected,
+                        onCheckedChange = { DirectBleF048Manager.setLowLatency(it) },
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                FiilGoldDivider()
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "开启后 FIIL 耳机将启用低延时游戏模式，但可能降低音质或易受干扰。",
+                    fontSize = 11.sp,
+                    color = FiilColors.Gold.copy(alpha = 0.78f),
+                    lineHeight = 16.sp,
+                )
+            }
+        }
+
+        // ── Card 4: 语音和提示音（仅 FIIL 机型显示）──────────────────────────────
+        if (profile.hasToneVolume) {
+            FiilCard(contentPadding = 16.dp) {
+                Text(text = "语音和提示音", fontSize = 16.sp, fontWeight = FontWeight.Medium, color = FiilColors.Gold)
+                Spacer(Modifier.height(8.dp))
+                FiilGoldDivider()
+                Spacer(Modifier.height(10.dp))
+                val toneLabel = when (state.toneVolume) {
+                    0 -> "音量高"
+                    1 -> "音量中"
+                    2 -> "音量低"
+                    3 -> "静音"
+                    else -> "未读取"
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = state.connected) { showTonePicker = true }
+                        .padding(vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(text = "语音提示音量", fontSize = 13.sp, color = FiilColors.Gold)
+                    Text(text = "$toneLabel  ›", fontSize = 13.sp, color = FiilColors.TextWhite)
                 }
             }
         }
 
-        // ── Card 2: 蓝牙畅连 ────────────────────────────────────────────────────
-        FiilCard(contentPadding = 16.dp) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(text = "蓝牙畅连", fontSize = 16.sp, fontWeight = FontWeight.Medium, color = FiilColors.Gold)
-                FiilGoldSwitch(
-                    checked = state.multipoint == true,
-                    enabled = state.connected,
-                    onCheckedChange = { DirectBleF048Manager.setMultipoint(it) },
+        // ── Card 5: AI 录音硬件设置（仅 F048 机型显示）───────────────────────────
+        if (profile.hasOnboardRecording) {
+            FiilCard(contentPadding = 16.dp) {
+                Text(text = "AI 录音设置", fontSize = 16.sp, fontWeight = FontWeight.Medium, color = FiilColors.Gold)
+                Spacer(Modifier.height(8.dp))
+                FiilGoldDivider()
+                Spacer(Modifier.height(12.dp))
+                Text(text = "录音存储模式", fontSize = 12.sp, color = FiilColors.Gold)
+                Spacer(Modifier.height(6.dp))
+                FiilSegmentedPill(
+                    options = listOf("自动选择", "耳机存储", "手机存储"),
+                    selectedIndex = (state.storageMode ?: 0).coerceIn(0, 2),
+                    onSelect = { if (state.connected) DirectBleF048Manager.setStorageMode(it) },
                 )
-            }
-            Spacer(Modifier.height(8.dp))
-            FiilGoldDivider()
-            Spacer(Modifier.height(8.dp))
-            Text(
-                text = "FIIL GS Links 耳机支持同时连接 2 个蓝牙设备；但与 LDAC 及 AI 录音功能无法同时启用。",
-                fontSize = 11.sp,
-                color = FiilColors.Gold.copy(alpha = 0.78f),
-                lineHeight = 16.sp,
-            )
-        }
-
-        // ── Card 3: 低延时模式 ──────────────────────────────────────────────────
-        FiilCard(contentPadding = 16.dp) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(text = "低延时模式", fontSize = 16.sp, fontWeight = FontWeight.Medium, color = FiilColors.Gold)
-                FiilGoldSwitch(
-                    checked = (state.lowLatency ?: 0) != 0,
-                    enabled = state.connected,
-                    onCheckedChange = { DirectBleF048Manager.setLowLatency(it) },
-                )
-            }
-            Spacer(Modifier.height(8.dp))
-            FiilGoldDivider()
-            Spacer(Modifier.height(8.dp))
-            Text(
-                text = "开启后 FIIL GS Links 耳机将启用低延时游戏模式，但可能降低音质或易受干扰。",
-                fontSize = 11.sp,
-                color = FiilColors.Gold.copy(alpha = 0.78f),
-                lineHeight = 16.sp,
-            )
-        }
-
-        // ── Card 4: 语音和提示音 ────────────────────────────────────────────────
-        FiilCard(contentPadding = 16.dp) {
-            Text(text = "语音和提示音", fontSize = 16.sp, fontWeight = FontWeight.Medium, color = FiilColors.Gold)
-            Spacer(Modifier.height(8.dp))
-            FiilGoldDivider()
-            Spacer(Modifier.height(10.dp))
-            val toneLabel = when (state.toneVolume) {
-                0 -> "音量高"
-                1 -> "音量中"
-                2 -> "音量低"
-                3 -> "静音"
-                else -> "未读取"
-            }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(enabled = state.connected) { showTonePicker = true }
-                    .padding(vertical = 6.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(text = "语音提示音量", fontSize = 13.sp, color = FiilColors.Gold)
-                Text(text = "$toneLabel  ›", fontSize = 13.sp, color = FiilColors.TextWhite)
-            }
-        }
-
-        // ── Card 5: AI 录音硬件设置 ─────────────────────────────────────────────
-        FiilCard(contentPadding = 16.dp) {
-            Text(text = "AI 录音设置", fontSize = 16.sp, fontWeight = FontWeight.Medium, color = FiilColors.Gold)
-            Spacer(Modifier.height(8.dp))
-            FiilGoldDivider()
-            Spacer(Modifier.height(12.dp))
-            Text(text = "录音存储模式", fontSize = 12.sp, color = FiilColors.Gold)
-            Spacer(Modifier.height(6.dp))
-            FiilSegmentedPill(
-                options = listOf("自动选择", "耳机存储", "手机存储"),
-                selectedIndex = (state.storageMode ?: 0).coerceIn(0, 2),
-                onSelect = { if (state.connected) DirectBleF048Manager.setStorageMode(it) },
-            )
-            Spacer(Modifier.height(12.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(text = "录音指示灯", fontSize = 13.sp, color = FiilColors.Gold)
-                FiilGoldSwitch(
-                    checked = state.pilotLamp == true,
-                    enabled = state.connected,
-                    onCheckedChange = { DirectBleF048Manager.setPilotLamp(it) },
-                )
-            }
-            Spacer(Modifier.height(10.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(text = "通话自动录音", fontSize = 13.sp, color = FiilColors.Gold)
-                FiilGoldSwitch(
-                    checked = state.callAutoRecord == true,
-                    enabled = state.connected,
-                    onCheckedChange = { DirectBleF048Manager.setCallAutoRecord(it) },
-                )
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(text = "录音指示灯", fontSize = 13.sp, color = FiilColors.Gold)
+                    FiilGoldSwitch(
+                        checked = state.pilotLamp == true,
+                        enabled = state.connected,
+                        onCheckedChange = { DirectBleF048Manager.setPilotLamp(it) },
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(text = "通话自动录音", fontSize = 13.sp, color = FiilColors.Gold)
+                    FiilGoldSwitch(
+                        checked = state.callAutoRecord == true,
+                        enabled = state.connected,
+                        onCheckedChange = { DirectBleF048Manager.setCallAutoRecord(it) },
+                    )
+                }
             }
         }
 
@@ -2381,7 +2553,15 @@ private fun FiilPlusSetTab(
             FiilGoldDivider()
             Spacer(Modifier.height(10.dp))
             Text(
-                text = "固件版本：${state.firmware.ifBlank { "未读取" }} · 地址：${state.address.ifBlank { "未连接" }}",
+                text = when (profile.kind) {
+                    HeadsetProfileKind.FIIL_F048,
+                    HeadsetProfileKind.FIIL_MATE ->
+                        "配置：${profile.profileBadge} · 固件：${state.firmware.ifBlank { "未读取" }} · 地址：${state.address.ifBlank { "未连接" }}"
+                    HeadsetProfileKind.GENERIC_BT ->
+                        "配置：${profile.profileBadge} · 设备：${profile.brandTitle} · 地址：${state.address.ifBlank { "未连接" }}"
+                    HeadsetProfileKind.NONE ->
+                        "当前未连接耳机 · AiPod 本地模式"
+                },
                 fontSize = 12.sp,
                 color = FiilColors.Gold.copy(alpha = 0.85f),
             )
@@ -2400,19 +2580,25 @@ private fun FiilPlusSetTab(
                         .clickable { showLogs = !showLogs },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text(text = if (showLogs) "收起 BLE 日志" else "查看 BLE 日志", fontSize = 12.sp, color = FiilColors.Gold)
+                    Text(
+                        text = if (showLogs) "收起蓝牙日志" else "查看蓝牙日志",
+                        fontSize = 12.sp,
+                        color = FiilColors.Gold,
+                    )
                 }
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(36.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(FiilColors.SurfaceDark)
-                        .border(0.5.dp, FiilColors.Red.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
-                        .clickable(enabled = state.connected) { DirectBleF048Manager.factoryReset() },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(text = "恢复出厂设置", fontSize = 12.sp, color = FiilColors.Red)
+                if (profile.hasFactoryReset) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(36.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(FiilColors.SurfaceDark)
+                            .border(0.5.dp, FiilColors.Red.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
+                            .clickable(enabled = state.connected) { DirectBleF048Manager.factoryReset() },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(text = "恢复出厂设置", fontSize = 12.sp, color = FiilColors.Red)
+                    }
                 }
             }
 
@@ -2674,9 +2860,9 @@ private fun BleConnectDialog(
                 ) {
                     Text(
                         text = if (state.scanning) {
-                            "正在搜索已配对与附近的 FIIL 耳机…"
+                            "正在搜索已配对与附近的蓝牙耳机…"
                         } else {
-                            "暂未发现 FIIL 耳机\n请确认耳机已开盖或已在手机蓝牙中配对，再点「重新搜索」"
+                            "暂未发现蓝牙耳机\n请确认耳机已开盖或已在手机蓝牙中配对，再点「重新搜索」"
                         },
                         fontSize = 12.sp,
                         color = FiilColors.TextMuted,
@@ -2685,8 +2871,14 @@ private fun BleConnectDialog(
                     )
                 }
             } else {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    displayList.take(5).forEach { dev ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 280.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    displayList.take(8).forEach { dev ->
                         val isCurrent = state.connected && state.address.equals(dev.address, ignoreCase = true)
                         Row(
                             modifier = Modifier
@@ -2715,7 +2907,7 @@ private fun BleConnectDialog(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = dev.name.ifBlank { "FIIL 耳机" },
+                                    text = dev.name.ifBlank { "蓝牙耳机" },
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = if (dev.isFiil) FiilColors.Gold else FiilColors.TextWhite,
@@ -2724,7 +2916,12 @@ private fun BleConnectDialog(
                                 )
                                 Spacer(Modifier.height(2.dp))
                                 Text(
-                                    text = if (isCurrent) "当前已连接" else "点击一键直连",
+                                    text = when {
+                                        isCurrent && dev.isFiil -> "当前已连接 · FIIL 原厂配置页"
+                                        isCurrent -> "当前已连接 · 通用蓝牙配置页"
+                                        dev.isFiil -> "点击连接 · 加载 FIIL 原厂配置页"
+                                        else -> "点击连接 · 加载通用蓝牙配置页"
+                                    },
                                     fontSize = 11.sp,
                                     color = if (isCurrent) FiilColors.Green else FiilColors.TextMuted,
                                 )

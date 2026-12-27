@@ -40,13 +40,17 @@ data class ScannedBleDevice(
 data class F048DirectState(
     val connected: Boolean = false,
     val isGenericHeadset: Boolean = false,
+    val earType: Int = -1,
     val genericBattery: Int? = null,
+    val genericBatterySource: String = "",
+    val a2dpConnected: Boolean = false,
+    val hfpConnected: Boolean = false,
     val connecting: Boolean = false,
     val scanning: Boolean = false,
     val address: String = "",
     val deviceName: String = "",
     val firmware: String = "",
-    val statusText: String = "未连接 · 点「扫描」或直接按上次 BLE 地址连接",
+    val statusText: String = "未连接 · 点击右上角「连接耳机」选择已配对蓝牙设备",
     val batteryLeft: Int? = null,
     val batteryRight: Int? = null,
     val batteryCase: Int? = null,
@@ -92,6 +96,10 @@ object DirectBleF048Manager {
     private val UUID_WRITE = UUID.fromString("0000ff17-0000-1000-8000-00805f9b34fb")
     private val UUID_NOTIFY = UUID.fromString("0000ff18-0000-1000-8000-00805f9b34fb")
     private val UUID_CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+    private val UUID_BAS_SERVICE = UUID.fromString("0000180f-0000-1000-8000-00805f9b34fb")
+    private val UUID_BAS_LEVEL = UUID.fromString("00002a19-0000-1000-8000-00805f9b34fb")
+    private const val ACTION_BATTERY_LEVEL_CHANGED = "android.bluetooth.device.action.BATTERY_LEVEL_CHANGED"
+    private const val EXTRA_BATTERY_LEVEL = "android.bluetooth.device.extra.BATTERY_LEVEL"
 
     private val FIIL_OUIS = setOf("B0:F1:A3", "FF:F1:A3")
 
@@ -136,6 +144,30 @@ object DirectBleF048Manager {
         override fun onReceive(context: Context, intent: android.content.Intent) {
             val action = intent.action ?: return
             when (action) {
+                ACTION_BATTERY_LEVEL_CHANGED -> {
+                    val dev = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                    }
+                    val level = intent.getIntExtra(EXTRA_BATTERY_LEVEL, -1)
+                    val devAddr = dev?.address?.uppercase(Locale.US)
+                    val cur = _state.value
+                    if (devAddr != null && cur.connected && cur.isGenericHeadset &&
+                        cur.address.equals(devAddr, ignoreCase = true)
+                    ) {
+                        if (level in 0..100) {
+                            logLine("收到系统蓝牙电量广播：${dev.name ?: devAddr} -> $level%")
+                            _state.update {
+                                it.copy(
+                                    genericBattery = level,
+                                    genericBatterySource = "系统蓝牙实时上报",
+                                )
+                            }
+                        }
+                    }
+                }
                 BluetoothDevice.ACTION_ACL_CONNECTED,
                 android.bluetooth.BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED,
                 android.bluetooth.BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED,
@@ -144,7 +176,7 @@ object DirectBleF048Manager {
                     syncWithSystemBluetooth(context.applicationContext, allowSwitch = true)
                 }
                 BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
-                    val dev = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                    val dev = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
                     } else {
                         @Suppress("DEPRECATION")
@@ -176,6 +208,7 @@ object DirectBleF048Manager {
             btReceiverRegistered = true
             runCatching {
                 val filter = android.content.IntentFilter().apply {
+                    addAction(ACTION_BATTERY_LEVEL_CHANGED)
                     addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
                     addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
                     addAction(android.bluetooth.BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
@@ -183,7 +216,7 @@ object DirectBleF048Manager {
                     addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
                     addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
                 }
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     ctx.registerReceiver(btSystemReceiver, filter, Context.RECEIVER_EXPORTED)
                 } else {
                     ctx.registerReceiver(btSystemReceiver, filter)
@@ -345,24 +378,42 @@ object DirectBleF048Manager {
         val fiilPaired = LinkedHashMap<String, ScannedBleDevice>()
         val otherPaired = LinkedHashMap<String, ScannedBleDevice>()
 
+        val activeAudioAddresses = runCatching {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
+            am?.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS)
+                ?.filter {
+                    it.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                        it.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                        it.type == android.media.AudioDeviceInfo.TYPE_BLE_HEADSET
+                }
+                ?.mapNotNull { it.address?.uppercase(Locale.US)?.takeIf { a -> a.length == 17 } }
+                ?.toSet()
+                ?: emptySet()
+        }.getOrDefault(emptySet())
+
         fun isLikelyNonHeadset(dev: BluetoothDevice, name: String): Boolean {
             val major = runCatching { dev.bluetoothClass?.majorDeviceClass }.getOrNull()
+            if (major == android.bluetooth.BluetoothClass.Device.Major.AUDIO_VIDEO) return false
             return major == android.bluetooth.BluetoothClass.Device.Major.COMPUTER ||
                 major == android.bluetooth.BluetoothClass.Device.Major.PHONE ||
                 major == android.bluetooth.BluetoothClass.Device.Major.IMAGING ||
                 major == android.bluetooth.BluetoothClass.Device.Major.PERIPHERAL ||
+                major == android.bluetooth.BluetoothClass.Device.Major.WEARABLE ||
                 name.contains("Mouse", ignoreCase = true) ||
                 name.contains("Keyboard", ignoreCase = true) ||
                 name.contains("Watch", ignoreCase = true) ||
-                name.contains("Band", ignoreCase = true)
+                name.contains("Band", ignoreCase = true) ||
+                name.contains("手环", ignoreCase = true) ||
+                name.contains("手表", ignoreCase = true)
         }
 
         fun classifyAndAdd(dev: BluetoothDevice, forceConnected: Boolean) {
             val addr = dev.address?.uppercase(Locale.US) ?: return
             val name = dev.name?.trim().orEmpty()
             val isFiil = name.contains("FIIL", ignoreCase = true) || FIIL_OUIS.any { addr.startsWith(it) }
-            val active = forceConnected || isDeviceConnectedNow(dev)
-            if (!isFiil && !active && isLikelyNonHeadset(dev, name)) return
+            val isActiveAudio = addr in activeAudioAddresses
+            if (!isFiil && !isActiveAudio && isLikelyNonHeadset(dev, name)) return
+            val active = isActiveAudio || forceConnected || isDeviceConnectedNow(dev)
 
             val displayBase = if (isFiil) name.removePrefix("LE-").ifBlank { "FIIL GS Links" } else name.ifBlank { addr }
             val tag = when {
@@ -371,7 +422,12 @@ object DirectBleF048Manager {
                 isFiil -> "已配对 · FIIL"
                 else -> "已配对 · 通用蓝牙"
             }
-            val item = ScannedBleDevice(addr, "$displayBase · $tag", if (active) -35 else -55, isFiil)
+            val rssiRank = when {
+                isActiveAudio -> -20
+                active -> -35
+                else -> -55
+            }
+            val item = ScannedBleDevice(addr, "$displayBase · $tag", rssiRank, isFiil)
             when {
                 active -> {
                     connectedNow[addr] = item
@@ -393,7 +449,8 @@ object DirectBleF048Manager {
                 classifyAndAdd(dev, forceConnected = false)
             }
         }
-        return connectedNow.values.toList() + fiilPaired.values.toList() + otherPaired.values.toList()
+        val activeSorted = connectedNow.values.sortedByDescending { it.rssi }
+        return activeSorted + fiilPaired.values.toList() + otherPaired.values.toList()
     }
 
     /**
@@ -413,12 +470,9 @@ object DirectBleF048Manager {
             val cur = _state.value
             val sameAddr = cur.address.equals(activeDevice.address, ignoreCase = true)
             if (cur.connected && sameAddr) {
-                // 已连同一设备：若为通用蓝牙，顺手刷新一次标准电量
+                // 已连同一设备：若为通用蓝牙，顺手刷新一次标准电量与 A2DP/HFP 连接态
                 if (cur.isGenericHeadset) {
-                    val bm = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-                    val dev = runCatching { bm?.adapter?.getRemoteDevice(activeDevice.address) }.getOrNull()
-                    val bat = dev?.let { readStandardBtBattery(it) }
-                    if (bat != null) _state.update { it.copy(genericBattery = bat) }
+                    refreshGenericStatus(context)
                 }
                 return
             }
@@ -438,6 +492,244 @@ object DirectBleF048Manager {
         if (v in 0..100) v else null
     }.getOrNull()
 
+    /**
+     * 刷新通用蓝牙耳机的真实电量与 A2DP/HFP 协议连接状态：
+     * 1) 读取系统 BluetoothDevice.getBatteryLevel()（融合 HFP AT 与 BLE BAS）；
+     * 2) 探测 A2DP（媒体音频）与 HEADSET（通话音频）真实在连态；
+     * 3) 若系统尚未读到电量，1.5s / 3.5s 补读两次并在必要时做一次轻量标准 BLE 电池服务 (0x180F/0x2A19) 探测。
+     */
+    fun refreshGenericStatus(context: Context, probeBasFallback: Boolean = false) {
+        if (!hasBleConnectPermission(context)) return
+        val cur = _state.value
+        if (!cur.connected || !cur.isGenericHeadset || cur.address.isBlank()) return
+        val bm = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager ?: return
+        val adapter = bm.adapter ?: return
+        val dev = runCatching { adapter.getRemoteDevice(cur.address) }.getOrNull() ?: return
+        val token = connectToken
+
+        // 1. 立即同步读取系统标准电量
+        val batNow = readStandardBtBattery(dev)
+        if (batNow != null) {
+            _state.update {
+                it.copy(
+                    genericBattery = batNow,
+                    genericBatterySource = if (it.genericBatterySource.isBlank()) "系统蓝牙 HFP/BLE" else it.genericBatterySource,
+                )
+            }
+            logLine("通用蓝牙电量刷新：${cur.deviceName} = $batNow%")
+        }
+
+        // 2. 探测 A2DP / HFP 协议连接状态
+        queryProfileConnectionForDevice(context.applicationContext, adapter, BluetoothProfile.A2DP, cur.address, token) { on ->
+            _state.update { it.copy(a2dpConnected = on) }
+        }
+        queryProfileConnectionForDevice(context.applicationContext, adapter, BluetoothProfile.HEADSET, cur.address, token) { on ->
+            _state.update { it.copy(hfpConnected = on) }
+        }
+
+        // 3. 延迟补读（HFP 连接后 AT 电量上报常延迟 1~3 秒）+ 可选标准 BLE BAS 0x180F 探测
+        if (batNow == null) {
+            ioExec.execute {
+                for (delayMs in listOf(1500L, 2000L)) {
+                    Thread.sleep(delayMs)
+                    if (connectToken != token) return@execute
+                    val retryBat = readStandardBtBattery(dev)
+                    if (retryBat != null) {
+                        logLine("延迟复读系统蓝牙电量成功：${cur.deviceName} = $retryBat%")
+                        _state.update {
+                            it.copy(
+                                genericBattery = retryBat,
+                                genericBatterySource = "系统蓝牙 HFP/BLE",
+                            )
+                        }
+                        return@execute
+                    }
+                }
+                if (probeBasFallback && connectToken == token && _state.value.genericBattery == null) {
+                    probeStandardBleBatteryService(context.applicationContext, dev, token)
+                }
+            }
+        }
+    }
+
+    private fun queryProfileConnectionForDevice(
+        ctx: Context,
+        adapter: BluetoothAdapter,
+        profile: Int,
+        targetAddr: String,
+        token: Long,
+        onResult: (Boolean) -> Unit,
+    ) {
+        runCatching {
+            adapter.getProfileProxy(
+                ctx,
+                object : BluetoothProfile.ServiceListener {
+                    override fun onServiceConnected(p: Int, proxy: BluetoothProfile) {
+                        val connected = runCatching {
+                            proxy.connectedDevices.any { it.address.equals(targetAddr, ignoreCase = true) }
+                        }.getOrDefault(false)
+                        if (connectToken == token) {
+                            onResult(connected)
+                        }
+                        runCatching { adapter.closeProfileProxy(p, proxy) }
+                    }
+
+                    override fun onServiceDisconnected(p: Int) = Unit
+                },
+                profile,
+            )
+        }
+    }
+
+    /**
+     * 标准 BLE GATT Battery Service (0x180F / 0x2A19) 轻量一次性探测：
+     * 仅在系统 getBatteryLevel() 返回 -1 时尝试一次，读完立刻断开关闭 GATT，5 秒超时保护，绝不干扰音频播放。
+     */
+    private fun probeStandardBleBatteryService(ctx: Context, dev: BluetoothDevice, token: Long) {
+        if (!hasBleConnectPermission(ctx)) return
+        logLine("尝试标准 BLE 电池服务 (0x180F) 一次性读取：${dev.address}")
+        val done = java.util.concurrent.atomic.AtomicBoolean(false)
+        var probeGatt: BluetoothGatt? = null
+        fun finish() {
+            if (done.compareAndSet(false, true)) {
+                runCatching { probeGatt?.disconnect() }
+                runCatching { probeGatt?.close() }
+                probeGatt = null
+            }
+        }
+        val cb = object : BluetoothGattCallback() {
+            override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+                if (newState == BluetoothProfile.STATE_CONNECTED && connectToken == token) {
+                    runCatching { g.discoverServices() }.onFailure { finish() }
+                } else {
+                    finish()
+                }
+            }
+
+            override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+                if (status != BluetoothGatt.GATT_SUCCESS || connectToken != token) {
+                    finish()
+                    return
+                }
+                val basChar = g.getService(UUID_BAS_SERVICE)?.getCharacteristic(UUID_BAS_LEVEL)
+                if (basChar == null) {
+                    logLine("设备未暴露标准 BLE 电池服务 (0x180F)")
+                    finish()
+                    return
+                }
+                val ok = runCatching { g.readCharacteristic(basChar) }.getOrDefault(false)
+                if (!ok) finish()
+            }
+
+            override fun onCharacteristicRead(
+                g: BluetoothGatt,
+                characteristic: BluetoothGattCharacteristic,
+                value: ByteArray,
+                status: Int,
+            ) {
+                if (status == BluetoothGatt.GATT_SUCCESS && value.isNotEmpty() && connectToken == token) {
+                    val pct = value[0].toInt() and 0xFF
+                    if (pct in 0..100) {
+                        logLine("通过标准 BLE 电池服务 (0x180F) 读到电量：$pct%")
+                        _state.update {
+                            it.copy(
+                                genericBattery = pct,
+                                genericBatterySource = "标准 BLE 电池服务",
+                            )
+                        }
+                    }
+                }
+                finish()
+            }
+
+            @Deprecated("Deprecated in API 33")
+            override fun onCharacteristicRead(
+                g: BluetoothGatt,
+                characteristic: BluetoothGattCharacteristic,
+                status: Int,
+            ) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                    @Suppress("DEPRECATION")
+                    val v = characteristic.value ?: ByteArray(0)
+                    onCharacteristicRead(g, characteristic, v, status)
+                }
+            }
+        }
+        probeGatt = runCatching {
+            dev.connectGatt(ctx, false, cb, BluetoothDevice.TRANSPORT_LE)
+        }.getOrNull()
+        if (probeGatt == null) {
+            finish()
+            return
+        }
+        Thread {
+            Thread.sleep(5000)
+            finish()
+        }.apply { name = "BasProbeTimeout"; isDaemon = true; start() }
+    }
+
+    // ------------------------------------------------------------------------
+    // 系统级通用音频操控（对所有品牌蓝牙耳机 100% 生效）
+    // ------------------------------------------------------------------------
+
+    fun dispatchSystemMediaKey(context: Context, keyCode: Int) {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager ?: return
+        val now = android.os.SystemClock.uptimeMillis()
+        runCatching {
+            am.dispatchMediaKeyEvent(android.view.KeyEvent(now, now, android.view.KeyEvent.ACTION_DOWN, keyCode, 0))
+            am.dispatchMediaKeyEvent(android.view.KeyEvent(now, now, android.view.KeyEvent.ACTION_UP, keyCode, 0))
+        }
+    }
+
+    fun getMediaVolumePercent(context: Context): Int {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager ?: return 50
+        val max = am.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val cur = am.getStreamVolume(android.media.AudioManager.STREAM_MUSIC).coerceIn(0, max)
+        return (cur * 100) / max
+    }
+
+    fun adjustMediaVolume(context: Context, raise: Boolean): Int {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager ?: return 50
+        val dir = if (raise) android.media.AudioManager.ADJUST_RAISE else android.media.AudioManager.ADJUST_LOWER
+        runCatching {
+            am.adjustStreamVolume(
+                android.media.AudioManager.STREAM_MUSIC,
+                dir,
+                android.media.AudioManager.FLAG_SHOW_UI,
+            )
+        }
+        return getMediaVolumePercent(context)
+    }
+
+    fun openSystemBluetoothSettings(context: Context) {
+        runCatching {
+            context.startActivity(
+                android.content.Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS)
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+        }
+    }
+
+    fun openSystemAudioEffects(context: Context): Boolean {
+        val eqIntent = android.content.Intent(android.media.audiofx.AudioEffect.ACTION_DISPLAY_AUDIO_EFFECT_CONTROL_PANEL).apply {
+            putExtra(android.media.audiofx.AudioEffect.EXTRA_PACKAGE_NAME, context.packageName)
+            putExtra(android.media.audiofx.AudioEffect.EXTRA_CONTENT_TYPE, android.media.audiofx.AudioEffect.CONTENT_TYPE_MUSIC)
+            addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val launched = runCatching {
+            context.startActivity(eqIntent)
+            true
+        }.getOrDefault(false)
+        if (launched) return true
+        return runCatching {
+            context.startActivity(
+                android.content.Intent(android.provider.Settings.ACTION_SOUND_SETTINGS)
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+            true
+        }.getOrDefault(false)
+    }
+
     fun connectGeneric(context: Context, address: String, displayName: String? = null) {
         init(context)
         if (!hasBleConnectPermission(context)) {
@@ -445,24 +737,31 @@ object DirectBleF048Manager {
             return
         }
         disconnect()
+        val myToken = ++connectToken
+        val upperAddr = address.uppercase(Locale.US)
         val bm = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-        val dev = runCatching { bm?.adapter?.getRemoteDevice(address.uppercase(Locale.US)) }.getOrNull()
+        val dev = runCatching { bm?.adapter?.getRemoteDevice(upperAddr) }.getOrNull()
         val cleanName = (displayName ?: dev?.name ?: "通用蓝牙耳机")
             .substringBefore(" · ")
             .ifBlank { "通用蓝牙耳机" }
         val bat = dev?.let { readStandardBtBattery(it) }
-        logLine("已切换至通用蓝牙耳机模式：$cleanName ($address) 电量=${bat ?: "未知"}")
+        logLine("已切换至通用蓝牙配置：$cleanName ($upperAddr) 系统电量=${bat?.let { "$it%" } ?: "未上报"}")
         _state.update {
             it.copy(
                 connected = true,
                 isGenericHeadset = true,
+                earType = -1,
                 genericBattery = bat,
+                genericBatterySource = if (bat != null) "系统蓝牙 HFP/BLE" else "",
                 connecting = false,
-                address = address.uppercase(Locale.US),
+                address = upperAddr,
                 deviceName = cleanName,
                 firmware = "通用蓝牙",
-                statusText = "已连接通用蓝牙耳机 · 支持同声传译 / 三场景录音 / AI 纪要",
+                statusText = "已连接通用蓝牙耳机 · 已切换至通用配置页",
             )
+        }
+        if (connectToken == myToken) {
+            refreshGenericStatus(context, probeBasFallback = true)
         }
     }
 
@@ -581,8 +880,20 @@ object DirectBleF048Manager {
         }
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putString(KEY_LAST_ADDR, addr).apply()
         val myToken = ++connectToken
-        _state.update { it.copy(connecting = true, connected = false, address = addr, statusText = "正在连接 $addr …") }
-        logLine("连接 $addr …")
+        val guessedName = runCatching { device.name?.trim().orEmpty() }.getOrDefault("")
+        val guessedEarType = moe.chenxy.fiilpods.pods.FiilModels.earTypeOfName(guessedName).takeIf { it > 0 } ?: 48
+        _state.update {
+            it.copy(
+                connecting = true,
+                connected = false,
+                isGenericHeadset = false,
+                earType = guessedEarType,
+                address = addr,
+                deviceName = guessedName.ifBlank { "FIIL 耳机" },
+                statusText = "正在连接 $addr …",
+            )
+        }
+        logLine("连接 $addr (earType=$guessedEarType) …")
 
         val preferSpp = !addr.startsWith("FF:")
         if (preferSpp) {
@@ -728,9 +1039,31 @@ object DirectBleF048Manager {
             it.copy(
                 connected = false,
                 isGenericHeadset = false,
+                earType = -1,
                 genericBattery = null,
+                genericBatterySource = "",
+                a2dpConnected = false,
+                hfpConnected = false,
                 connecting = false,
+                deviceName = "",
+                firmware = "",
+                batteryLeft = null,
+                batteryRight = null,
+                batteryCase = null,
+                lowLatency = null,
+                multipoint = null,
+                toneVolume = null,
+                eqState = F048RecordingProtocol.F048EqState(),
+                touchKeys = emptyMap(),
+                surplusLeftMin = null,
+                surplusRightMin = null,
+                storageMode = null,
+                pilotLamp = null,
+                callAutoRecord = null,
                 liveRecording = false,
+                recordingStatus = "空闲",
+                downloadProgress = "",
+                deviceFiles = emptyList(),
                 statusText = "未连接",
             )
         }
@@ -1253,7 +1586,8 @@ object DirectBleF048Manager {
                 cid == 39 && cmd == 3 -> {
                     val nm = payload.toString(Charsets.US_ASCII).trimEnd('\u0000')
                     if (nm.isNotEmpty()) {
-                        _state.update { it.copy(deviceName = nm, statusText = "已连接 · $nm") }
+                        val detectedType = moe.chenxy.fiilpods.pods.FiilModels.earTypeOfName(nm).takeIf { it > 0 } ?: _state.value.earType.takeIf { it > 0 } ?: 48
+                        _state.update { it.copy(deviceName = nm, earType = detectedType, statusText = "已连接 · $nm") }
                     }
                 }
                 cid == 39 && cmd == 4 -> {

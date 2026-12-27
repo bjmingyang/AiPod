@@ -78,6 +78,7 @@ import kotlinx.coroutines.withContext
 import moe.chenxy.fiilpods.f048.DirectBleF048Manager
 import moe.chenxy.fiilpods.f048.PlaybackCaptureService
 import moe.chenxy.fiilpods.f048.SherpaAsrModel
+import moe.chenxy.fiilpods.f048.resolveHeadsetProfile
 import top.yukonga.miuix.kmp.basic.Text
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -407,7 +408,8 @@ fun FiilPlusSceneRecordScreen(
             Manifest.permission.RECORD_AUDIO,
         ) == PackageManager.PERMISSION_GRANTED
 
-        if (bleState.connected && !bleState.isGenericHeadset) {
+        val canUseF048BleRecord = bleState.connected && resolveHeadsetProfile(bleState).hasOnboardRecording
+        if (canUseF048BleRecord) {
             useHeadphoneBle = true
             isRecordingLocal = true
             statusTip = "正在通过 FIIL 耳机麦克风采集「${scene.title}」…"
@@ -492,7 +494,7 @@ fun FiilPlusSceneRecordScreen(
     val micPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
-        if (granted || bleState.connected) {
+        if (granted || (bleState.connected && resolveHeadsetProfile(bleState).hasOnboardRecording)) {
             triggerStart()
         } else {
             Toast.makeText(context, "请授予麦克风权限后再开始录音", Toast.LENGTH_SHORT).show()
