@@ -1105,12 +1105,61 @@ object SimultaneousInterpreter {
         }
         speechRecognizer = sr
         val engineLabel = if (explicitComponent != null) "Google离线" else if (preferOfflineAsr) "离线ASR" else "系统ASR"
+        val readyWatchdog = if (explicitComponent != null) {
+            Runnable {
+                if (!isActive.get() || speechRecognizer !== sr) return@Runnable
+                runCatching { sr.destroy() }
+                if (speechRecognizer === sr) speechRecognizer = null
+                val base = ctx.getExternalFilesDir(null) ?: ctx.filesDir
+                val localFallback = listOf(
+                    SherpaAsrModel.SENSEVOICE_VAD,
+                    SherpaAsrModel.X_ASR_FP32,
+                    SherpaAsrModel.X_ASR_INT8,
+                ).firstOrNull { m ->
+                    val d = java.io.File(base, m.folderRel)
+                    m.requiredFiles.all { fn -> java.io.File(d, fn).exists() }
+                }
+                if (localFallback != null) {
+                    val d = java.io.File(base, localFallback.folderRel)
+                    _state.update {
+                        it.copy(
+                            statusText = "Google 离线服务被本机系统拦截无响应，已自动切至本地 ${localFallback.label}…",
+                        )
+                    }
+                    if (localFallback == SherpaAsrModel.SENSEVOICE_VAD) {
+                        startSenseVoiceVadOfflineLoop(ctx, d)
+                    } else {
+                        startSherpaOnnxOfflineLoop(
+                            ctx = ctx,
+                            model = localFallback,
+                            encoderPath = java.io.File(d, localFallback.encoderFile).absolutePath,
+                            decoderPath = java.io.File(d, localFallback.decoderFile).absolutePath,
+                            joinerPath = java.io.File(d, localFallback.joinerFile).absolutePath,
+                            tokensPath = java.io.File(d, "tokens.txt").absolutePath,
+                        )
+                    }
+                } else {
+                    _state.update {
+                        it.copy(
+                            running = false,
+                            micLevel = 0f,
+                            statusText = "Google 离线语音服务被国行系统禁用（超时无响应），请点右上角「模型管理」下载 SenseVoice-Small",
+                        )
+                    }
+                    isActive.set(false)
+                }
+            }
+        } else null
+        readyWatchdog?.let { mainHandler.postDelayed(it, 4500L) }
+
         sr.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
+                readyWatchdog?.let { mainHandler.removeCallbacks(it) }
                 _state.update { it.copy(statusText = "正在监听（${it.langPair.label} · $engineLabel）请直接说话…") }
             }
 
             override fun onBeginningOfSpeech() {
+                readyWatchdog?.let { mainHandler.removeCallbacks(it) }
                 _state.update { it.copy(statusText = "检测到说话声音，正在识别（${it.langPair.label}）…") }
             }
 
@@ -1173,6 +1222,7 @@ object SimultaneousInterpreter {
             }
 
             override fun onError(error: Int) {
+                readyWatchdog?.let { mainHandler.removeCallbacks(it) }
                 _state.update { it.copy(micLevel = 0f) }
                 if (!isActive.get()) return
                 if (isTtsSpeaking.get()) return

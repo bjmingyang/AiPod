@@ -347,33 +347,66 @@ fun FiilPlusModelHubScreen(
                                 }
                             }
 
-                            // ── Google 官方离线语音专属操作栏 ────────────────────
+                            // ── Google 官方离线语音专属操作栏与明确指引 ──────────────
                             if (isGoogle) {
                                 Spacer(Modifier.height(8.dp))
                                 Text(
                                     text = googleState.statusNote,
                                     fontSize = 11.sp,
-                                    color = if (googleState.packageInstalled) FiilColors.Green else FiilColors.TextMuted,
+                                    color = if (googleState.packageInstalled) FiilColors.Green else FiilColors.Gold,
+                                    lineHeight = 16.sp,
                                 )
-                                Spacer(Modifier.height(8.dp))
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                Spacer(Modifier.height(6.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(FiilColors.Card)
+                                        .border(0.5.dp, FiilColors.CardBorder, RoundedCornerShape(8.dp))
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
                                 ) {
-                                    if (googleState.packageInstalled) {
+                                    Text(
+                                        text = buildString {
+                                            append("Google Play 商店安装指引：\n")
+                                            append("• 中文搜：「Google 语音识别与合成」\n")
+                                            append("• 英文搜：「Speech Recognition & Synthesis」\n")
+                                            append("• 认准开发者：Google LLC（包名 com.google.android.tts）\n")
+                                            if (!googleState.packageInstalled) {
+                                                append("• 安装完成后回到本页点右上角「刷新」，再点「管理离线语音包」下载中/英文包即可。")
+                                            } else {
+                                                append("• 装好后可在「系统语音引擎设置」将首选引擎切为 Google 语音识别与合成，并点「离线语音语言包」下载中文/英文；如国产系统限制 Google 离线识别，推荐直接使用下方 SenseVoice-Small。")
+                                            }
+                                        },
+                                        fontSize = 10.sp,
+                                        color = FiilColors.TextMuted,
+                                        lineHeight = 15.sp,
+                                    )
+                                }
+                                Spacer(Modifier.height(8.dp))
+                                if (!googleState.packageInstalled) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
                                         Box(
                                             modifier = Modifier
-                                                .weight(1f)
+                                                .weight(1.4f)
                                                 .clip(RoundedCornerShape(8.dp))
-                                                .background(FiilColors.Card)
-                                                .border(0.5.dp, FiilColors.GoldTrack, RoundedCornerShape(8.dp))
-                                                .clickable(enabled = googleState.downloadingLang == null) {
-                                                    SherpaModelManager.triggerGoogleOfflinePackDownload(context, "zh-CN")
+                                                .background(FiilColors.Gold)
+                                                .clickable {
+                                                    if (!SherpaModelManager.openPlayStoreForGoogleSpeech(context)) {
+                                                        Toast.makeText(context, "未找到 Play 商店，请手动搜索「Google 语音识别与合成」", Toast.LENGTH_LONG).show()
+                                                    }
                                                 }
-                                                .padding(vertical = 6.dp),
+                                                .padding(vertical = 7.dp),
                                             contentAlignment = Alignment.Center,
                                         ) {
-                                            Text(text = "下中文离线包", fontSize = 10.sp, color = FiilColors.Gold)
+                                            Text(
+                                                text = "去 Play 商店安装",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = FiilColors.DarkOnGold,
+                                            )
                                         }
                                         Box(
                                             modifier = Modifier
@@ -381,26 +414,77 @@ fun FiilPlusModelHubScreen(
                                                 .clip(RoundedCornerShape(8.dp))
                                                 .background(FiilColors.Card)
                                                 .border(0.5.dp, FiilColors.GoldTrack, RoundedCornerShape(8.dp))
-                                                .clickable(enabled = googleState.downloadingLang == null) {
-                                                    SherpaModelManager.triggerGoogleOfflinePackDownload(context, "en-US")
-                                                }
-                                                .padding(vertical = 6.dp),
+                                                .clickable { SherpaModelManager.openVoiceInputSettings(context) }
+                                                .padding(vertical = 7.dp),
                                             contentAlignment = Alignment.Center,
                                         ) {
-                                            Text(text = "下英文离线包", fontSize = 10.sp, color = FiilColors.Gold)
+                                            Text(text = "系统语音设置", fontSize = 10.sp, color = FiilColors.GoldDim)
                                         }
                                     }
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(FiilColors.Card)
-                                            .border(0.5.dp, FiilColors.GoldTrack, RoundedCornerShape(8.dp))
-                                            .clickable { SherpaModelManager.openVoiceInputSettings(context) }
-                                            .padding(vertical = 6.dp),
-                                        contentAlignment = Alignment.Center,
+                                } else {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     ) {
-                                        Text(text = "系统语音设置", fontSize = 10.sp, color = FiilColors.GoldDim)
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1.2f)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(FiilColors.Gold.copy(alpha = 0.18f))
+                                                .border(0.6.dp, FiilColors.Gold, RoundedCornerShape(8.dp))
+                                                .clickable {
+                                                    if (!SherpaModelManager.openGoogleOfflineLanguageManager(context)) {
+                                                        Toast.makeText(context, "未找到离线语言页，请点右侧「系统语音设置」", Toast.LENGTH_SHORT).show()
+                                                    }
+                                                }
+                                                .padding(vertical = 7.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                text = "离线语音语言包",
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = FiilColors.Gold,
+                                            )
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1.1f)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(FiilColors.Card)
+                                                .border(0.5.dp, FiilColors.GoldTrack, RoundedCornerShape(8.dp))
+                                                .clickable {
+                                                    SherpaModelManager.openVoiceInputSettings(context)
+                                                }
+                                                .padding(vertical = 7.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                text = "系统语音引擎设置",
+                                                fontSize = 10.sp,
+                                                color = FiilColors.Gold,
+                                            )
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(0.9f)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(FiilColors.Card)
+                                                .border(0.5.dp, FiilColors.GoldTrack, RoundedCornerShape(8.dp))
+                                                .clickable {
+                                                    if (!SherpaModelManager.openPlayStoreForGoogleSpeech(context)) {
+                                                        Toast.makeText(context, "请在 Play 商店搜索「Google 语音识别与合成」", Toast.LENGTH_LONG).show()
+                                                    }
+                                                }
+                                                .padding(vertical = 7.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                text = "Play 商店",
+                                                fontSize = 10.sp,
+                                                color = FiilColors.GoldDim,
+                                            )
+                                        }
                                     }
                                 }
                             } else if (installed && !interpState.running) {

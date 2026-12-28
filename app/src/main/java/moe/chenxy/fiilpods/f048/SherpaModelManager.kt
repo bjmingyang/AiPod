@@ -36,6 +36,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class ModelDownloadState(
     val activeModel: SherpaAsrModel? = null,
@@ -205,12 +206,27 @@ object SherpaModelManager {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             }
+            val checkSettled = AtomicBoolean(false)
+            val checkWatchdog = Runnable {
+                if (checkSettled.compareAndSet(false, true)) {
+                    runCatching { sr.destroy() }
+                    _googleState.update {
+                        it.copy(
+                            checking = false,
+                            statusNote = "已安装 Google 语音服务 (${comp.packageName})；本机国行系统限制自动查询离线包（如启动同传无响应，推荐直接使用下方 SenseVoice-Small）",
+                        )
+                    }
+                }
+            }
+            mainHandler.postDelayed(checkWatchdog, 3500L)
             runCatching {
                 sr.checkRecognitionSupport(
                     intent,
                     checkExecutor,
                     object : RecognitionSupportCallback {
                         override fun onSupportResult(support: RecognitionSupport) {
+                            mainHandler.removeCallbacks(checkWatchdog)
+                            if (!checkSettled.compareAndSet(false, true)) return
                             val installed = support.installedOnDeviceLanguages.toSet()
                             val supported = support.supportedOnDeviceLanguages.toSet()
                             val zhOk = installed.any { it.startsWith("zh", ignoreCase = true) }
@@ -232,10 +248,17 @@ object SherpaModelManager {
                         }
 
                         override fun onError(error: Int) {
+                            mainHandler.removeCallbacks(checkWatchdog)
+                            if (!checkSettled.compareAndSet(false, true)) return
+                            val desc = if (error == SpeechRecognizer.ERROR_CANNOT_CHECK_SUPPORT) {
+                                "已安装 Google 语音服务（本机系统限制自动查询离线包列表；若启动同传无响应，推荐改用下方 SenseVoice-Small）"
+                            } else {
+                                "已检测到 Google 语音服务（状态码=$error；如无法启动，推荐改用下方 SenseVoice-Small）"
+                            }
                             _googleState.update {
                                 it.copy(
                                     checking = false,
-                                    statusNote = "已检测到 Google 语音服务（状态码=$error，可直接启用或点下方按钮下离线包）",
+                                    statusNote = desc,
                                 )
                             }
                             mainHandler.post { runCatching { sr.destroy() } }
@@ -243,8 +266,11 @@ object SherpaModelManager {
                     },
                 )
             }.onFailure {
-                _googleState.update {
-                    it.copy(checking = false, statusNote = "已检测到 Google 语音服务，可直接切换使用")
+                mainHandler.removeCallbacks(checkWatchdog)
+                if (checkSettled.compareAndSet(false, true)) {
+                    _googleState.update {
+                        it.copy(checking = false, statusNote = "已检测到 Google 语音服务，可直接切换测试")
+                    }
                 }
                 runCatching { sr.destroy() }
             }
@@ -253,9 +279,18 @@ object SherpaModelManager {
 
     fun triggerGoogleOfflinePackDownload(context: Context, langTag: String) {
         val appCtx = context.applicationContext
-        val comp = findGoogleRecognitionComponent(appCtx) ?: return
+        val comp = findGoogleRecognitionComponent(appCtx)
+        if (comp == null) {
+            _googleState.update {
+                it.copy(
+                    downloadingLang = null,
+                    statusNote = "未检测到 Google 语音服务，请先点下方「去 Play 商店安装」安装 Google 语音识别与合成",
+                )
+            }
+            return
+        }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            openVoiceInputSettings(appCtx)
+            openGoogleOfflineLanguageManager(appCtx)
             return
         }
         _googleState.update {
@@ -264,7 +299,7 @@ object SherpaModelManager {
         mainHandler.post {
             val sr = runCatching { SpeechRecognizer.createSpeechRecognizer(appCtx, comp) }.getOrNull()
             if (sr == null) {
-                _googleState.update { it.copy(downloadingLang = null, statusNote = "无法绑定 Google 服务，请点系统设置手动下载") }
+                _googleState.update { it.copy(downloadingLang = null, statusNote = "无法绑定 Google 服务，请点「管理离线包」手动下载") }
                 return@post
             }
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -273,45 +308,76 @@ object SherpaModelManager {
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val settled = AtomicBoolean(false)
+                val watchdog = Runnable {
+                    if (settled.compareAndSet(false, true)) {
+                        runCatching { sr.destroy() }
+                        val opened = openGoogleOfflineLanguageManager(appCtx)
+                        _googleState.update {
+                            it.copy(
+                                downloadingLang = null,
+                                statusNote = if (opened) {
+                                    "Google 后台静默下载被系统限制（Noop），已为你打开 Google 官方离线语音包管理页，请直接勾选下载中/英文包"
+                                } else {
+                                    "Google 后台静默下载无响应（被系统 flag 禁用），请点下方「管理离线包」或「系统语音设置」手动下载，或改用 SenseVoice-Small"
+                                },
+                            )
+                        }
+                    }
+                }
+                mainHandler.postDelayed(watchdog, 4500L)
                 runCatching {
                     sr.triggerModelDownload(
                         intent,
                         checkExecutor,
                         object : ModelDownloadListener {
                             override fun onProgress(completedPercent: Int) {
+                                mainHandler.removeCallbacks(watchdog)
                                 _googleState.update {
                                     it.copy(statusNote = "Google 离线语音包 ($langTag) 下载中：$completedPercent%")
                                 }
                             }
 
                             override fun onSuccess() {
-                                _googleState.update {
-                                    it.copy(downloadingLang = null, statusNote = "✓ Google $langTag 离线语音包下载完成！")
-                                }
-                                mainHandler.post {
-                                    runCatching { sr.destroy() }
-                                    checkGoogleOfflineSpeech(appCtx)
+                                mainHandler.removeCallbacks(watchdog)
+                                if (settled.compareAndSet(false, true)) {
+                                    _googleState.update {
+                                        it.copy(downloadingLang = null, statusNote = "✓ Google $langTag 离线语音包下载完成！")
+                                    }
+                                    mainHandler.post {
+                                        runCatching { sr.destroy() }
+                                        checkGoogleOfflineSpeech(appCtx)
+                                    }
                                 }
                             }
 
                             override fun onScheduled() {
-                                _googleState.update {
-                                    it.copy(downloadingLang = null, statusNote = "已加入系统后台下载队列 ($langTag)，请保持网络畅通")
+                                mainHandler.removeCallbacks(watchdog)
+                                if (settled.compareAndSet(false, true)) {
+                                    _googleState.update {
+                                        it.copy(downloadingLang = null, statusNote = "已加入系统后台下载队列 ($langTag)，请保持网络畅通")
+                                    }
+                                    mainHandler.post { runCatching { sr.destroy() } }
                                 }
-                                mainHandler.post { runCatching { sr.destroy() } }
                             }
 
                             override fun onError(error: Int) {
-                                _googleState.update {
-                                    it.copy(downloadingLang = null, statusNote = "触发下载返回码=$error，可点「系统语音设置」手动下载")
+                                mainHandler.removeCallbacks(watchdog)
+                                if (settled.compareAndSet(false, true)) {
+                                    _googleState.update {
+                                        it.copy(downloadingLang = null, statusNote = "后台下载返回码=$error，请点「管理离线包」手动下载")
+                                    }
+                                    mainHandler.post { runCatching { sr.destroy() } }
                                 }
-                                mainHandler.post { runCatching { sr.destroy() } }
                             }
                         },
                     )
                 }.onFailure { err ->
-                    _googleState.update { it.copy(downloadingLang = null, statusNote = "触发下载异常：${err.message}") }
-                    runCatching { sr.destroy() }
+                    mainHandler.removeCallbacks(watchdog)
+                    if (settled.compareAndSet(false, true)) {
+                        _googleState.update { it.copy(downloadingLang = null, statusNote = "触发下载异常：${err.message}") }
+                        runCatching { sr.destroy() }
+                    }
                 }
             } else {
                 runCatching { sr.triggerModelDownload(intent) }
@@ -321,7 +387,52 @@ object SherpaModelManager {
         }
     }
 
-    fun openVoiceInputSettings(context: Context) {
+    /**
+     * 直达 Play 商店安装「Google 语音识别与合成」(com.google.android.tts)。
+     */
+    fun openPlayStoreForGoogleSpeech(context: Context): Boolean {
+        val uris = listOf(
+            "market://details?id=com.google.android.tts",
+            "https://play.google.com/store/apps/details?id=com.google.android.tts",
+        )
+        for (u in uris) {
+            val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(u)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (runCatching { context.startActivity(intent) }.isSuccess) return true
+        }
+        return false
+    }
+
+    /**
+     * 拉起真正可见且 exported=true 的 Google 离线语音语言包管理页：
+     * 1) Google 主应用「离线语音识别语言包」(com.google.android.speech.embedded.MANAGE_LANGUAGES)
+     * 2) Google 语音识别与合成「语音数据安装页」(android.speech.tts.engine.INSTALL_TTS_DATA)
+     * 3) Android 系统「文字转语音(TTS)输出设置」(com.android.settings.TTS_SETTINGS)
+     * （刻意跳过未导出或会静默退出的 legacy DownloadActivity，避免点击毫无反应）
+     */
+    fun openGoogleOfflineLanguageManager(context: Context): Boolean {
+        val pm = context.packageManager
+        val intents = listOf(
+            Intent("com.google.android.speech.embedded.MANAGE_LANGUAGES")
+                .setPackage("com.google.android.googlequicksearchbox"),
+            Intent("android.speech.tts.engine.INSTALL_TTS_DATA")
+                .setPackage("com.google.android.tts"),
+            Intent("com.android.settings.TTS_SETTINGS"),
+            Intent(Settings.ACTION_VOICE_INPUT_SETTINGS),
+            Intent(Settings.ACTION_SETTINGS),
+        )
+        for (i in intents) {
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val resolved = runCatching { pm.resolveActivity(i, 0) }.getOrNull()
+            if (resolved != null && resolved.activityInfo?.exported == true) {
+                if (runCatching { context.startActivity(i) }.isSuccess) return true
+            }
+        }
+        return openVoiceInputSettings(context)
+    }
+
+    fun openVoiceInputSettings(context: Context): Boolean {
         val intents = listOf(
             Intent("com.android.settings.TTS_SETTINGS"),
             Intent(Settings.ACTION_VOICE_INPUT_SETTINGS),
@@ -329,8 +440,9 @@ object SherpaModelManager {
         )
         for (i in intents) {
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            if (runCatching { context.startActivity(i) }.isSuccess) return
+            if (runCatching { context.startActivity(i) }.isSuccess) return true
         }
+        return false
     }
 
     // ========================================================================
